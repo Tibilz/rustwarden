@@ -4,11 +4,16 @@
 'use strict';
 
 const CLIENT_VERSION = '2026.10.0';
+// Chrome-Build: compat.js setzt RW_PLATFORM. Dort gibt es keine native App (kein Touch ID) und
+// die Zwischenablage wird über ein Offscreen-Dokument geleert.
+const CHROME = globalThis.RW_PLATFORM === 'chrome';
+const NATIVE = !CHROME && typeof browser.runtime.sendNativeMessage === 'function';
+const DEVICE = CHROME ? { type: '2', name: 'chrome' } : { type: '20', name: 'safari' };
 const HEAD = {
   Accept: 'application/json',
   'Bitwarden-Client-Name': 'browser',
   'Bitwarden-Client-Version': CLIENT_VERSION,
-  'Device-Type': '20',
+  'Device-Type': DEVICE.type,
 };
 const DEFAULTS = {
   timeout: 15,
@@ -207,6 +212,7 @@ async function settings() {
 }
 
 async function native(msg) {
+  if (!NATIVE) throw new Error('Touch ID ist in diesem Browser nicht verfügbar');
   let r;
   try {
     r = await browser.runtime.sendNativeMessage('application.id', msg);
@@ -265,9 +271,9 @@ async function login(m) {
     password: p.hash,
     scope: 'api offline_access',
     client_id: 'browser',
-    deviceType: '20',
+    deviceType: DEVICE.type,
     deviceIdentifier: await deviceId(),
-    deviceName: 'safari',
+    deviceName: DEVICE.name,
   };
   const remembered = ((await lget('remember')) || {})[accountId(p)];
   if (m.twoFactor) {
@@ -1613,6 +1619,7 @@ const handlers = {
       hasPin: !!(await pinBlob()),
       pinPersist: !!(await aget('pin')),
       hasBio: !!(await aget('bio')),
+      bioSupported: NATIVE,
       bioAuto: (await settings()).bioAutoPrompt !== false,
     };
   },
@@ -1769,6 +1776,7 @@ const handlers = {
       hasPin: !!(await pinBlob()),
       pinPersist: !!(await aget('pin')),
       hasBio: !!(await aget('bio')),
+      bioSupported: NATIVE,
       rememberedHosts: Object.keys(await hostMap()).length,
     };
   },
@@ -1854,7 +1862,7 @@ async function onLoginPage(sender) {
 }
 
 browser.runtime.onMessage.addListener((m, sender, respond) => {
-  if (!m || !m.cmd) return;
+  if (!m || !m.cmd || m.target === 'offscreen') return;
   // Volle Rechte nur für eigene Erweiterungsseiten (Popup bzw. Popup-im-Tab).
   const fromExt =
     sender.id === browser.runtime.id && (sender.url ? String(sender.url).startsWith(EXT) : !sender.tab);
@@ -1905,9 +1913,27 @@ browser.alarms.onAlarm.addListener(async (a) => {
   else if (a.name === 'clip') {
     const hash = await sget('clip');
     await S.remove('clip');
-    if (hash) native({ cmd: 'clipClear', hash }).catch(() => {});
+    if (hash && NATIVE) native({ cmd: 'clipClear', hash }).catch(() => {});
+    else if (hash && CHROME) clearClipChrome().catch(() => {});
   }
 });
+
+// Chrome: Service Worker haben keinen Zugriff auf die Zwischenablage – kurz ein Offscreen-Dokument öffnen.
+async function clearClipChrome() {
+  if (!browser.offscreen) return;
+  try {
+    await browser.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['CLIPBOARD'],
+      justification: 'Kopiertes Passwort nach Ablauf der Frist aus der Zwischenablage löschen',
+    });
+  } catch {} // existiert schon
+  try {
+    await browser.runtime.sendMessage({ target: 'offscreen', cmd: 'clearClipboard' });
+  } finally {
+    await browser.offscreen.closeDocument().catch(() => {});
+  }
+}
 
 browser.commands.onCommand.addListener((cmd) => {
   if (cmd !== 'autofill') return;

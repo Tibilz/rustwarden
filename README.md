@@ -1,6 +1,7 @@
 # RustWarden
 
-A lightweight, Bitwarden-compatible password manager extension for Safari on macOS.
+A lightweight, Bitwarden-compatible password manager extension for Safari on macOS, with a
+Chrome build (also works in Edge, Brave and other Chromium browsers).
 All cryptography runs in a small Rust core compiled to WebAssembly; the UI is plain DOM
 without a framework, and the background page unloads when idle.
 
@@ -91,12 +92,28 @@ and resets any signing settings you changed in it.
 macOS keychain ("Always Trust"). If Safari opens your server's web vault without a warning,
 the extension can reach it too.
 
+## Chrome / Chromium
+
+```sh
+./build-chrome.sh            # or ./build-chrome.sh --no-wasm to reuse extension/wasm
+```
+
+This assembles `dist/chrome/` (and `dist/rustwarden-chrome.zip`) from the same `extension/`
+sources: the background script runs as a service worker, a small shim (`chrome/compat.js`) maps
+`browser.*` to `chrome.*`, and clipboard clearing uses an offscreen document. Load it via
+*chrome://extensions → Developer mode → Load unpacked → `dist/chrome`*. Requires Chrome 127+.
+
+Differences from Safari: there is no Touch ID (it needs the native Safari app; PIN unlock works),
+and clipboard clearing empties the clipboard unconditionally instead of only when it still
+holds the copied value.
+
 ## Project layout
 
 | Path | Purpose |
 | --- | --- |
 | `core/` | Rust crate: KDF, EncString encryption (AES-256-CBC + HMAC-SHA256), RSA-OAEP, vault encryption/decryption, TOTP, generators. Stateless, JSON in/out. |
 | `extension/` | The web extension: background page, popup, content script, inline menu and passkey dialog. |
+| `chrome/` | Chrome-only files: `browser` shim, service-worker entry, offscreen document for clipboard clearing, manifest transform used by `build-chrome.sh`. |
 | `native/` | Swift handler for Touch ID (keychain-backed unlock secret) and clipboard clearing. Copied into the Xcode project by `build.sh`. |
 | `tests/e2e.js` | End-to-end test that loads the unmodified background script into a Node VM and runs it against a real server. |
 | `tests/crypto-interop.test.js` | Cross-checks the WASM core against an independent implementation (Node.js `crypto`): KDFs, EncStrings, attachment format, RFC 6238 vectors, tamper detection, malformed input. |
@@ -109,6 +126,8 @@ cd core && cargo test --release
 node tests/crypto-interop.test.js # WASM core vs. Node.js crypto (needs extension/wasm from ./build.sh)
 node tests/popup-render.test.js   # popup rendering and TOTP auto-copy, no browser needed
 node tests/background-offline.test.js # background script without a server: context menus, identity fill
+./build-chrome.sh && npm i --no-save puppeteer-core && npx @puppeteer/browsers install chrome@stable
+node tests/chrome-smoke.js <path to Chrome for Testing> # Chrome build in a real browser
 ```
 
 The end-to-end test needs a **throwaway** Vaultwarden with open registration. It creates two

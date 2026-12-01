@@ -1526,11 +1526,12 @@ async function viewSettings() {
           ? 'Die PIN ist dauerhaft gespeichert. Wer Zugriff auf deine Dateien hat, kann sie offline durchprobieren.'
           : 'Standard: Nach einem Browser-Neustart ist einmal das Master-Passwort nötig. Dauerhaft gespeichert ist der PIN-geschützte Schlüssel offline angreifbar.',
       ),
-      el('label', {}, 'Entsperren mit Touch ID'),
-      r.hasBio
-        ? act('Touch ID deaktivieren', async () => (await send('bioDisable'), again('Touch ID deaktiviert')))
-        : act('Touch ID aktivieren', async () => (await send('bioEnable'), again('Touch ID aktiviert'))),
-      r.hasBio && toggle('bioAutoPrompt', 'Beim Öffnen sofort nach Touch ID fragen'),
+      r.bioSupported && el('label', {}, 'Entsperren mit Touch ID'),
+      r.bioSupported &&
+        (r.hasBio
+          ? act('Touch ID deaktivieren', async () => (await send('bioDisable'), again('Touch ID deaktiviert')))
+          : act('Touch ID aktivieren', async () => (await send('bioEnable'), again('Touch ID aktiviert')))),
+      r.bioSupported && r.hasBio && toggle('bioAutoPrompt', 'Beim Öffnen sofort nach Touch ID fragen'),
 
       section('Automatisches Ausfüllen'),
       el('label', {}, 'Standard-URI-Übereinstimmungserkennung'),

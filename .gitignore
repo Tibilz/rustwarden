@@ -7,3 +7,5 @@
 .DS_Store
 *.xcuserstate
 xcuserdata/
+/dist/
+/node_modules/
