@@ -29,7 +29,7 @@ fi
 # Das Projekt listet die Dateien aus extension/ einzeln auf; fehlt eine, wäre die App unbemerkt unvollständig.
 for f in extension/*; do
   # project.pbxproj (bis Xcode 26) oder project.xcproj
-  grep -qsE "/$f[\";]" $PROJ/RustWarden.xcodeproj/project.{pbxproj,xcproj} || {
+  grep -qsE "/${f}[\";]" $PROJ/RustWarden.xcodeproj/project.{pbxproj,xcproj} || {
     echo "Das Xcode-Projekt kennt $f noch nicht – bitte einmal ./build.sh --regen ausführen (setzt eigene Signatur-Einstellungen im Projekt zurück)."
     exit 1
   }
