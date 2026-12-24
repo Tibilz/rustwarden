@@ -3,6 +3,7 @@
 // Offscreen-Zwischenablage, Popup, Content-Script/Inline-Menü, Passkey-Brücke und Kontextmenüs.
 // Aufruf: ./build-chrome.sh && npm i --no-save puppeteer-core && npx @puppeteer/browsers install chrome@stable
 //         node tests/chrome-smoke.js <Pfad zur Chrome-for-Testing-Binärdatei>
+// HEADLESS=1: ohne Fenster; KEEP_CLIPBOARD=1: das Leeren der Zwischenablage nicht prüfen.
 const path = require('path');
 const http = require('http');
 const puppeteer = require('puppeteer-core');
@@ -17,23 +18,23 @@ const ok = (c, w) => { console.log((c ? 'OK   ' : 'FAIL ') + w); if (!c) fails++
 (async () => {
   await new Promise((r) => server.listening ? r() : server.once('listening', r));
   const site = `http://127.0.0.1:${server.address().port}/`;
-  const b = await puppeteer.launch({ executablePath: exe, headless: false, pipe: true, enableExtensions: [ext],
+  const b = await puppeteer.launch({ executablePath: exe, headless: !!process.env.HEADLESS, pipe: true, enableExtensions: [ext],
     args: ['--no-first-run', '--window-size=900,700'] });
   const swT = await b.waitForTarget((t) => t.type() === 'service_worker' && t.url().endsWith('/sw.js'), { timeout: 15000 });
   const sw = await swT.worker();
   const id = new URL(swT.url()).host;
   ok(true, 'Service Worker startet (' + id + ')');
-  const r = await sw.evaluate(async () => {
+  const r = await sw.evaluate(async (keepClipboard) => {
     const out = {};
     out.platform = RW_PLATFORM + '/' + CHROME + '/' + NATIVE;
     const c = await core(); out.rand = c.random_b64(16).length;
     await loadPsl(); out.base = baseDomain('a.b.example.co.uk');
     out.st = await new Promise((res) => handlers.status({}, {}).then(res, (e) => res({ err: e.message })));
     out.gs = await handlers.getSettings({});
-    try { await clearClipChrome(); out.clip = 'ok'; } catch (e) { out.clip = e.message; }
+    try { if (!keepClipboard) await clearClipChrome(); out.clip = 'ok'; } catch (e) { out.clip = e.message; }
     await browser.storage.local.set({ settings: { ...(await settings()), inline: true } });
     return out;
-  });
+  }, !!process.env.KEEP_CLIPBOARD);
   ok(r.platform === 'chrome/true/false', 'Plattform erkannt: ' + r.platform);
   ok(r.rand === 24, 'WASM-Kern läuft im Service Worker');
   ok(r.base === 'example.co.uk', 'Public-Suffix-Liste geladen: ' + r.base);

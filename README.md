@@ -192,7 +192,7 @@ Known limitations:
   share one key. A malicious server could move an encrypted URI, including its checksum, from one such
   item to another. Editing does not upgrade them; re-creating or re-importing an item does.
 - **Client identification.** Requests identify as the official browser client
-  (`Bitwarden-Client-Name: browser`, with a fixed version string in `extension/background.js`),
+  (`Bitwarden-Client-Name: browser`, with a fixed version string in `extension/bg/core.js`),
   because servers may reject unknown clients. Whether bitwarden.com accepts this is untested.
 - **Session key in memory.** While unlocked, the decrypted vault key is kept in the browser's
   session storage (RAM only) so the background page can unload. Access and refresh tokens are

@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Baut die Chrome-Variante (auch für Edge/Brave/Vivaldi) nach dist/chrome und dist/rustwarden-chrome.zip.
 #   ./build-chrome.sh            WASM-Kern neu bauen und Erweiterung zusammenstellen
 #   ./build-chrome.sh --no-wasm  vorhandenes extension/wasm verwenden
@@ -19,15 +19,9 @@ fi
 echo "==> Chrome-Erweiterung zusammenstellen"
 rm -rf $OUT
 mkdir -p $OUT
-cp -R extension/ $OUT/
-cp chrome/compat.js chrome/sw.js chrome/offscreen.html chrome/offscreen.js $OUT/
-node chrome/manifest.js extension/manifest.json $OUT/manifest.json
-# Erweiterungsseiten: den browser→chrome-Shim vor dem eigenen Skript laden
-for f in popup.html inline.html passkey.html; do
-  sed -i '' 's#^\( *\)<script src="\([a-z]*\)\.js"></script>#\1<script src="compat.js"></script>\
-\1<script src="\2.js"></script>#' $OUT/$f
-  grep -q 'compat.js' $OUT/$f || { echo "compat.js fehlt in $f"; exit 1; }
-done
+cp -R extension/. $OUT/
+cp chrome/compat.js chrome/offscreen.html chrome/offscreen.js $OUT/
+node chrome/manifest.js $OUT
 find $OUT -name .DS_Store -delete
 rm -f dist/rustwarden-chrome.zip
 (cd $OUT && zip -qr -X ../rustwarden-chrome.zip .)

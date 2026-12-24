@@ -22,7 +22,17 @@
   "background": {
     "scripts": [
       "wasm/rw_core.js",
-      "background.js"
+      "bg/core.js",
+      "bg/auth.js",
+      "bg/vault.js",
+      "bg/files.js",
+      "bg/transfer.js",
+      "bg/match.js",
+      "bg/save.js",
+      "bg/fill.js",
+      "bg/passkeys.js",
+      "bg/menus.js",
+      "bg/main.js"
     ]
   },
   "content_scripts": [

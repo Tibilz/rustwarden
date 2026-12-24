@@ -1,8 +1,6 @@
 // Regressionstest: render() darf null/false/undefined nicht als Text ("null") in die Seite schreiben.
 // Minimales DOM mit der Semantik von ParentNode.replaceChildren/append: Nicht-Knoten werden zu String(x).
-const fs = require('fs');
 const vm = require('vm');
-const path = require('path');
 
 class Node {
   constructor(tag) {
@@ -70,7 +68,8 @@ const ctx = vm.createContext({
     tabs: { query: async () => [] },
   },
 });
-vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/popup.js'), 'utf8'), ctx);
+const { popup, read } = require('./sources');
+for (const f of popup) vm.runInContext(read(f), ctx, { filename: f });
 
 const header = vm.runInContext("el('header', {}, 'Kopf')", ctx);
 ctx.__args = [header, null, false, undefined, [null, false]];

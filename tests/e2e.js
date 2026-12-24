@@ -1,4 +1,4 @@
-// End-to-End-Test: lädt extension/background.js unverändert in eine Node-VM mit nachgebildeter
+// End-to-End-Test: lädt die Hintergrundskripte (extension/bg/) unverändert in eine Node-VM mit nachgebildeter
 // browser.*-API und fährt ihn gegen ein echtes Vaultwarden.
 const fs = require('fs');
 const vm = require('vm');
@@ -54,7 +54,7 @@ const ctx = vm.createContext({
         ? new Response(JSON.stringify(fakePrelogin), { status: 200, headers: { 'Content-Type': 'application/json' } })
         : realFetch(u, init),
 });
-for (const f of ['wasm/rw_core.js', 'background.js']) vm.runInContext(fs.readFileSync(`${EXT_DIR}/${f}`, 'utf8'), ctx, { filename: f });
+for (const f of require('./sources').background) vm.runInContext(fs.readFileSync(`${EXT_DIR}/${f}`, 'utf8'), ctx, { filename: f });
 vm.runInContext('globalThis.__core = core; globalThis.__fillPage = fillPage;', ctx);
 
 // fillPage in einer nachgebildeten Seite ausführen (Origin + ein Passwortfeld).

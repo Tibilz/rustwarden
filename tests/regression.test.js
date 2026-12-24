@@ -41,7 +41,7 @@ async function background(net) {
       return { arrayBuffer: async () => new Uint8Array(fs.readFileSync(f)), text: async () => fs.readFileSync(f, 'utf8') };
     },
   });
-  for (const f of ['wasm/rw_core.js', 'background.js']) vm.runInContext(read(f), ctx, { filename: f });
+  for (const f of require('./sources').background) vm.runInContext(read(f), ctx, { filename: f });
   const run = (c) => vm.runInContext(c, ctx);
   const w = await run('core()');
   const session = JSON.stringify({ user: w.random_b64(64), orgs: {} });
@@ -258,7 +258,7 @@ const tests = {
         window, location: { origin: 'o' }, document: { querySelectorAll: () => [sel] }, getComputedStyle: () => ({ visibility: 'visible' }),
         Event: class {}, HTMLInputElement: class {}, HTMLTextAreaElement: class {},
       });
-      const src = read('background.js');
+      const src = read('bg/fill.js');
       vm.runInContext(src.slice(src.indexOf('function fillPage(d)'), src.indexOf('// Zugangsdaten, die für https')), ctx);
       ctx.d = { origin: 'o', kind: 'rules', rules: [['x', '', value]] };
       vm.runInContext('fillPage(d)', ctx);
