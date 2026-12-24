@@ -13,9 +13,12 @@ fs.writeFileSync(file('sw.js'), `importScripts(${scripts});\n`);
 m.background = { service_worker: 'sw.js' };
 m.minimum_chrome_version = '127'; // action.openPopup ohne Nutzergeste
 delete m.browser_specific_settings;
-m.permissions = m.permissions.filter((p) => p !== 'nativeMessaging').concat('offscreen');
+m.permissions = m.permissions.filter((p) => p !== 'nativeMessaging').concat('offscreen', 'idle');
 for (const cs of m.content_scripts) cs.js = ['compat.js', ...cs.js];
-for (const w of m.web_accessible_resources) w.resources.push('compat.js');
+for (const w of m.web_accessible_resources) {
+  // passkey-page.js registriert der Service Worker selbst (syncPasskeyBridge) – für Seiten nicht abrufbar.
+  w.resources = w.resources.filter((r) => r !== 'passkey-page.js').concat('compat.js');
+}
 fs.writeFileSync(file('manifest.json'), JSON.stringify(m, null, 2) + '\n');
 
 // Erweiterungsseiten: den browser→chrome-Shim vor dem ersten eigenen Skript laden.

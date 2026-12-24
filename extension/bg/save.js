@@ -50,3 +50,45 @@ async function acceptPending(ts) {
   setBadge('');
   return {};
 }
+
+// ---------- „Speichern?“ auf der Seite ----------
+
+// Nach dem Absenden lädt die Seite meist neu. Einige Sekunden lang nachsehen und den Hinweis anzeigen, sobald
+// die (neue) Seite steht – ohne Listener, der die Erweiterung bei jedem Seitenaufruf wecken würde.
+async function offerInPage(tabId, ts) {
+  const ask = (m) => browser.tabs.sendMessage(tabId, { evt: 'saveBar', ...m }, { frameId: 0 }).catch(() => null);
+  for (let i = 0; i < 24; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const p = await sget('pendingSave');
+    if (!p || p.ts !== ts || !(await getSession())) return;
+    const tab = await browser.tabs.get(tabId).catch(() => null);
+    if (!tab) return;
+    if (tab.status && tab.status !== 'complete') continue;
+    const r = await ask({});
+    if (!r || r.has) continue;
+    const token = crypto.randomUUID();
+    await S.set({ ['sav:' + tabId]: { token, ts: Date.now() } });
+    await ask({ token });
+  }
+}
+
+const saveAuth = (m, sender) => frameAuth('sav:' + sender.tab.id, m, sender, 600000);
+
+async function saveInfo(m, sender) {
+  await saveAuth(m, sender);
+  await needSession();
+  const p = await sget('pendingSave');
+  return (p && p.tabId === sender.tab.id && (await evalPending())) || { kind: 'none' };
+}
+
+async function saveAct(m, sender) {
+  await saveAuth(m, sender);
+  const p = await sget('pendingSave');
+  if (!p || p.ts !== m.ts) throw new Error('Die Speichern-Abfrage hat sich geändert');
+  if (m.action === 'save') {
+    await assertVisible(sender, 'save');
+    await acceptPending(m.ts);
+  } else if (m.action === 'never') await handlers.neverDomain();
+  else await handlers.pendingDismiss();
+  return {};
+}

@@ -31,6 +31,7 @@
       "bg/save.js",
       "bg/fill.js",
       "bg/passkeys.js",
+      "bg/health.js",
       "bg/menus.js",
       "bg/main.js"
     ]
@@ -44,7 +45,7 @@
       "js": [
         "content.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_start"
     }
   ],
   "permissions": [
@@ -89,6 +90,10 @@
       "resources": [
         "inline.html",
         "inline.js",
+        "guard.js",
+        "frame.css",
+        "save.html",
+        "save.js",
         "passkey.html",
         "passkey.js",
         "passkey-page.js"

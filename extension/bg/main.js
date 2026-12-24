@@ -179,6 +179,7 @@ const handlers = {
       pinPersist: !!(await aget('pin')),
       hasBio: !!(await aget('bio')),
       bioSupported: NATIVE,
+      idleSupported: !!browser.idle,
       rememberedHosts: Object.keys(await hostMap()).length,
     };
   },
@@ -190,6 +191,7 @@ const handlers = {
     if ('defaultMatch' in patch && ![0, 1, 2, 3, 4, 5].includes(patch.defaultMatch)) throw new Error('Ungültige Übereinstimmungserkennung');
     await L.set({ settings: { ...(await settings()), ...patch } });
     if (await getSession()) await touch();
+    if ('passkeys' in patch) await syncPasskeyBridge();
     return {};
   },
   // --- aus dem Inline-Menü (iframe in der Webseite) ---
@@ -206,6 +208,7 @@ const handlers = {
     // Nur Einträge, die zur Seite des Tabs passen – das iframe kann nichts anderes anfordern.
     const ok = (await matchesFor(sender.tab.url)).some((v) => v.id === m.id && v.reprompt !== 1);
     if (!ok) throw new Error('Eintrag passt nicht zu dieser Seite');
+    await assertVisible(sender, 'inline');
     const r = await fill(m.id, sender.tab.id, sender.tab.url);
     if (r.filled) await rememberHost(sender.tab.url, m.id).catch(() => {});
     return r;
@@ -216,19 +219,35 @@ const handlers = {
   },
   pkInfo,
   pkFinish,
+  saveInfo,
+  saveAct,
+  health,
+  healthLeaks,
 };
+// Fenster in der Seite weisen sich mit einem Zufalls-Token aus. Es gilt befristet und nur für das erste iframe,
+// das es verwendet – eine Kopie, die die Seite selbst einbettet, wird abgewiesen.
+async function frameAuth(key, m, sender, maxAge) {
+  const t = await sget(key);
+  if (!t || typeof m.token !== 'string' || t.token !== m.token || Date.now() - t.ts > maxAge) throw new Error('Nicht erlaubt');
+  if (t.frameId === undefined) await S.set({ [key]: { ...t, frameId: sender.frameId } });
+  else if (t.frameId !== sender.frameId) throw new Error('Nicht erlaubt');
+  return t;
+}
 // Inline-Menü: Token, das unser Content-Script im Top-Frame des Tabs vergeben hat (5 Minuten gültig).
-async function inlineAuth(m, sender) {
-  const t = await sget('inl:' + sender.tab.id);
-  if (!t || typeof m.token !== 'string' || t.token !== m.token || Date.now() - t.ts > 300000) throw new Error('Nicht erlaubt');
+const inlineAuth = (m, sender) => frameAuth('inl:' + sender.tab.id, m, sender, 300000);
+
+// Clickjacking: Vor jeder Aktion bestätigt das Content-Script, dass das Fenster sichtbar und unverdeckt ist.
+async function assertVisible(sender, kind) {
+  const r = await browser.tabs.sendMessage(sender.tab.id, { evt: 'frameCheck', kind }, { frameId: 0 }).catch(() => null);
+  if (!r || !r.ok) throw new Error('Die Seite verdeckt oder verändert dieses Fenster – bitte das RustWarden-Symbol verwenden');
 }
 
 // Befehle, die unsere iframes innerhalb von Webseiten senden dürfen – und nur diese.
-const FRAME_ONLY = new Set(['inlineList', 'inlineFill', 'pkInfo', 'pkFinish']);
+const FRAME_ONLY = new Set(['inlineList', 'inlineFill', 'pkInfo', 'pkFinish', 'saveInfo', 'saveAct']);
 const FRAME_CMDS = new Set([...FRAME_ONLY, 'openPopup']);
 // Befehle, die keine Nutzeraktivität bedeuten und daher den Sperr-Timer nicht verlängern
 // (z. B. der TOTP-Countdown eines offenen Eintrags oder ein in die Seite eingebettetes Menü).
-const PASSIVE = new Set(['lock', 'logout', 'status', 'totp', 'inlineList', 'pkInfo', 'openPopup', 'getSettings']);
+const PASSIVE = new Set(['lock', 'logout', 'status', 'totp', 'inlineList', 'pkInfo', 'saveInfo', 'openPopup', 'getSettings']);
 
 function excluded(url, list) {
   let host;
@@ -250,13 +269,16 @@ async function onSubmitted(m, sender) {
   await S.set({
     pendingSave: {
       url,
+      tabId: sender.tab ? sender.tab.id : undefined,
       username: String(m.username || '').slice(0, 500),
       password: m.password,
       oldPassword: String(m.oldPassword || '').slice(0, 1000),
       ts: Date.now(),
     },
   });
-  if (await getSession()) await evalPending().catch(() => {});
+  if (!(await getSession())) return;
+  const info = await evalPending().catch(() => null);
+  if (info && st.saveBar && sender.tab) offerInPage(sender.tab.id, info.ts).catch(() => {});
 }
 
 // Optional (Einstellungen): Treffer-Zähler und Auto-Ausfüllen auf Seiten mit Passwortfeld.
@@ -282,6 +304,11 @@ browser.runtime.onMessage.addListener((m, sender, respond) => {
     }
     if (m.cmd === 'inlineToken' && !sender.frameId && typeof m.token === 'string' && m.token.length <= 64) {
       S.set({ ['inl:' + sender.tab.id]: { token: m.token, ts: Date.now() } }).then(() => respond({}), () => respond({}));
+      return true;
+    }
+    if (m.cmd === 'pageSettings') {
+      const pick = (s) => ({ inline: !!s.inline, badge: !!s.badge, autoFill: !!s.autoFill });
+      settings().then((s) => respond(pick(s)), () => respond(pick({})));
       return true;
     }
     if (m.cmd === 'submitted') onSubmitted(m, sender).catch(() => {});
@@ -314,16 +341,35 @@ async function logoutAll() {
 
 browser.alarms.onAlarm.addListener(async (a) => {
   if (a.name === 'lock') {
-    if ((await settings()).timeoutAction === 'logout') await logoutAll();
-    else await lock();
-  }
-  else if (a.name === 'clip') {
+    await onTimeout();
+  } else if (a.name === 'clip') {
     const hash = await sget('clip');
     await S.remove('clip');
     if (hash && NATIVE) native({ cmd: 'clipClear', hash }).catch(() => {});
     else if (hash && CHROME) clearClipChrome().catch(() => {});
   }
 });
+
+if (browser.idle) {
+  browser.idle.onStateChanged.addListener(async (state) => {
+    if (state === 'locked' && (await settings()).lockOnIdle && (await getSession())) await onTimeout();
+  });
+}
+
+// Chrome: Passkey-Brücke schon vor den Skripten der Seite laden – und nur, solange die Funktion an ist.
+// (Safari: das Content-Script fügt sie ein.)
+async function syncPasskeyBridge() {
+  if (!CHROME) return;
+  const on = (await settings()).passkeys !== false;
+  const have = (await browser.scripting.getRegisteredContentScripts({ ids: ['passkeys'] })).length > 0;
+  if (on === have) return;
+  if (!on) return browser.scripting.unregisterContentScripts({ ids: ['passkeys'] });
+  await browser.scripting.registerContentScripts([
+    { id: 'passkeys', js: ['passkey-page.js'], matches: ['http://*/*', 'https://*/*'], runAt: 'document_start', world: 'MAIN' },
+  ]);
+}
+browser.runtime.onInstalled.addListener(() => syncPasskeyBridge().catch(() => {}));
+browser.runtime.onStartup.addListener(() => syncPasskeyBridge().catch(() => {}));
 
 // Chrome: Service Worker haben keinen Zugriff auf die Zwischenablage – kurz ein Offscreen-Dokument öffnen.
 async function clearClipChrome() {

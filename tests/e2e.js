@@ -37,6 +37,7 @@ const browser = {
   tabs: {
     query: async () => (activeTab ? [activeTab] : []),
     get: async (id) => tabsById[id] || { id, url: 'about:blank' },
+    sendMessage: async (id, m) => (m.evt === 'frameCheck' ? { ok: true } : undefined),
   },
 };
 const realFetch = fetch;

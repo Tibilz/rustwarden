@@ -31,7 +31,7 @@
   }
   const button = (label, fn, primary) => {
     const b = el('button', primary ? 'primary' : '', label);
-    b.onclick = fn;
+    b.onclick = guarded(fn);
     return b;
   };
 

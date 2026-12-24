@@ -52,7 +52,14 @@ impl Key {
 /// Leitet Master-Key und Login-Hash aus E-Mail + Master-Passwort ab.
 /// `kdf`: { kdf: 0 (PBKDF2) | 1 (Argon2id), kdfIterations, kdfMemory, kdfParallelism }
 pub fn derive(email: &str, password: &str, kdf: &Value) -> R<([u8; 32], String)> {
-    let email = email.trim().to_lowercase();
+    let mk = derive_key(&email.trim().to_lowercase(), password, kdf)?;
+    let mut hash = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(&mk, password.as_bytes(), 1, &mut hash);
+    Ok((mk, b64(&hash)))
+}
+
+/// Reine Schlüsselableitung mit unverändertem Salt (Konto: E-Mail, Export: zufälliger Text).
+pub fn derive_key(salt: &str, password: &str, kdf: &Value) -> R<[u8; 32]> {
     // Grenzen wie in den offiziellen Clients: ein bösartiger Server darf weder eine billige KDF
     // (Brute-Force des Login-Hashs) noch absurde Werte (Hänger/Speicherüberlauf) erzwingen.
     let num = |k: &str, default: u64| -> R<u64> {
@@ -72,13 +79,13 @@ pub fn derive(email: &str, password: &str, kdf: &Value) -> R<([u8; 32], String)>
     match num("kdf", 0)? {
         0 => {
             let iters = bound("Iterationen", num("kdfIterations", 600_000)?, 100_000, 2_000_000)?;
-            pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), email.as_bytes(), iters, &mut mk)
+            pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), iters, &mut mk)
         }
         1 => {
             let iters = bound("Iterationen", num("kdfIterations", 3)?, 2, 10)?;
             let mem = bound("Speicher (MiB)", num("kdfMemory", 64)?, 16, 1024)?;
             let par = bound("Parallelität", num("kdfParallelism", 4)?, 1, 16)?;
-            let salt = Sha256::digest(email.as_bytes());
+            let salt = Sha256::digest(salt.as_bytes());
             let params = argon2::Params::new(mem * 1024, iters, par, Some(32))
                 .map_err(|e| format!("Ungültige Argon2-Parameter: {e}"))?;
             argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
@@ -87,9 +94,7 @@ pub fn derive(email: &str, password: &str, kdf: &Value) -> R<([u8; 32], String)>
         }
         n => return Err(format!("Unbekannter KDF-Typ {n}")),
     }
-    let mut hash = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(&mk, password.as_bytes(), 1, &mut hash);
-    Ok((mk, b64(&hash)))
+    Ok(mk)
 }
 
 /// HKDF-Expand des Master-Keys zu enc+mac (zum Entschlüsseln des User-Keys).

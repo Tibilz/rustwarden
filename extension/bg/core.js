@@ -26,6 +26,8 @@ const DEFAULTS = {
   autoCopyTotp: true,
   badge: false,
   autoFill: false,
+  saveBar: true, // „Speichern?“ direkt auf der Seite anbieten (sonst nur im Popup)
+  lockOnIdle: true, // bei Bildschirmsperre/Ruhezustand sperren (nur Chrome, Safari kennt die API nicht)
   inline: false,
   passkeys: true,
   bioAutoPrompt: true, // beim Öffnen des gesperrten Popups sofort nach Touch ID fragen
@@ -43,11 +45,14 @@ const L = browser.storage.local;
 try {
   browser.storage.session?.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch?.(() => {});
 } catch {}
+// Chrome: auch storage.local (Zugangstoken, verschlüsselter Tresor) vor Content-Scripts verschließen; sie
+// fragen ihre drei Schalter per Nachricht ab. In Safari liest das Content-Script die Einstellungen selbst.
+if (CHROME) L.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch?.(() => {});
 const mem = {};
 const S = browser.storage.session || {
-  get: async (k) => ({ [k]: mem[k] }),
+  get: async (k) => (k == null ? { ...mem } : Object.fromEntries([].concat(k).map((x) => [x, mem[x]]))),
   set: async (o) => void Object.assign(mem, o),
-  remove: async (k) => void delete mem[k],
+  remove: async (k) => void [].concat(k).forEach((x) => delete mem[x]),
   clear: async () => void Object.keys(mem).forEach((k) => delete mem[k]),
 };
 const lget = async (k) => (await L.get(k))[k];
@@ -69,10 +74,24 @@ async function aset(o, id) {
   await L.set(r);
 }
 const adel = async (k) => L.remove(`a:${await aid()}:${k}`);
-const getSession = async () => ((await aid()) ? sget('s:' + (await aid())) : undefined);
-const setSession = async (v, id) => S.set({ ['s:' + id]: v });
+// `lockAt`: Ende der Sperrfrist. Timer können im Ruhezustand ausfallen oder verspätet kommen – die Frist
+// gilt trotzdem ab der ersten Anfrage danach.
+async function getSession(id) {
+  id ??= await aid();
+  if (!id) return undefined;
+  const r = await S.get(['s:' + id, 'lockAt']);
+  if (r['s:' + id] && r.lockAt && Date.now() >= r.lockAt) {
+    await onTimeout();
+    return undefined;
+  }
+  return r['s:' + id];
+}
+async function setSession(v, id) {
+  await S.remove('lockAt');
+  await S.set({ ['s:' + id]: v });
+}
 async function needSession(id) {
-  const s = id ? await sget('s:' + id) : await getSession();
+  const s = await getSession(id);
   if (!s) throw new Error('Tresor ist gesperrt');
   return s;
 }

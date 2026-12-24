@@ -222,12 +222,15 @@ function busy(btn, fn) {
   };
 }
 
-function askPassword() {
+// Passwort-Dialog. `submit(wert)` darf mit Fehler ablehnen (Dialog bleibt offen); liefert sein Ergebnis oder null.
+function askSecret({ text, label, button = 'Bestätigen', repeat, submit }) {
   return new Promise((resolve) => {
-    const inp = el('input', { type: 'password', placeholder: 'Master-Passwort', autocomplete: 'off' });
-    const done = (ok) => {
+    const inp = el('input', { type: 'password', placeholder: label, autocomplete: 'off' });
+    const again = repeat ? el('input', { type: 'password', placeholder: label + ' wiederholen', autocomplete: 'off', style: 'margin-top:6px' }) : null;
+    const ok = el('button', { class: 'primary' }, button);
+    const done = (r) => {
       dlg.remove();
-      resolve(ok);
+      resolve(r);
     };
     const dlg = el(
       'div',
@@ -235,30 +238,24 @@ function askPassword() {
       el(
         'form',
         {
-          onsubmit: async (e) => {
-            e.preventDefault();
-            try {
-              await send('verify', { password: inp.value });
-              done(true);
-            } catch (err) {
-              toast(err.message);
-            }
-          },
+          onsubmit: busy(ok, async () => {
+            if (again && again.value !== inp.value) throw new Error('Die Passwörter stimmen nicht überein');
+            done(await submit(inp.value));
+          }),
         },
-        el('p', {}, 'Master-Passwort erneut eingeben'),
+        el('p', {}, text),
         inp,
-        el(
-          'div',
-          { class: 'btns' },
-          el('button', { type: 'button', onclick: () => done(false) }, 'Abbrechen'),
-          el('button', { class: 'primary' }, 'Bestätigen'),
-        ),
+        again,
+        el('div', { class: 'btns' }, el('button', { type: 'button', onclick: () => done(null) }, 'Abbrechen'), ok),
       ),
     );
     document.body.append(dlg);
     inp.focus();
   });
 }
+
+const askPassword = async () =>
+  !!(await askSecret({ text: 'Master-Passwort erneut eingeben', label: 'Master-Passwort', submit: (password) => send('verify', { password }) }));
 
 async function guard(it) {
   if (!it.reprompt || verified.has(it.id)) return true;

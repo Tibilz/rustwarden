@@ -28,6 +28,15 @@ pub fn derive_keys(email: &str, password: &str, kdf: &str) -> Result<String, JsE
     })())
 }
 
+/// Schlüssel für passwortgeschützte Exporte (Bitwarden-Format), als Base64.
+#[wasm_bindgen]
+pub fn export_key(password: &str, salt: &str, kdf: &str) -> Result<String, JsError> {
+    js((|| {
+        let mk = crypto::derive_key(salt, password, &parse(kdf)?)?;
+        Ok(crypto::b64(&crypto::stretch(&mk)?.to_bytes()))
+    })())
+}
+
 /// -> Sitzungs-JSON { user, orgs }
 #[wasm_bindgen]
 pub fn open_session(master_key: &str, profile: &str) -> Result<String, JsError> {

@@ -201,7 +201,7 @@ async function lock() {
   dropViews();
   for (const a of await accountList()) await S.remove('s:' + a.id);
   dropViews(); // auch verwerfen, was zwischen den beiden Schritten noch entschlüsselt wurde
-  await S.remove(['pendingSave', 'pendingLogin']);
+  await S.remove(['pendingSave', 'pendingLogin', 'lockAt']);
   await browser.alarms.clear('lock');
   setBadge('');
   notifyLocked();
@@ -253,8 +253,20 @@ async function switchTo(id) {
 
 async function touch() {
   const { timeout } = await settings();
-  if (timeout > 0) browser.alarms.create('lock', { delayInMinutes: timeout });
-  else await browser.alarms.clear('lock');
+  if (timeout > 0) {
+    browser.alarms.create('lock', { delayInMinutes: timeout });
+    await S.set({ lockAt: Date.now() + timeout * 60000 });
+  } else {
+    await browser.alarms.clear('lock');
+    await S.remove('lockAt');
+  }
+}
+
+// Sperrfrist abgelaufen oder Bildschirm gesperrt: je nach Einstellung sperren oder abmelden.
+async function onTimeout() {
+  await S.remove('lockAt');
+  if ((await settings()).timeoutAction === 'logout') await logoutAll();
+  else await lock();
 }
 
 function setBadge(text, tabId) {

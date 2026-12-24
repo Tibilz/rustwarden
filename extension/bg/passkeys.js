@@ -127,6 +127,9 @@ async function pkBegin(m, sender) {
 async function pkReq(m, sender) {
   const req = await sget('pk:' + m.reqId);
   if (!req || req.tabId !== sender.tab.id || Date.now() - req.ts > 180000) throw new Error('Anfrage abgelaufen');
+  // Nur das erste iframe, das die Anfrage öffnet, darf sie bearbeiten.
+  if (req.frameId === undefined) await S.set({ ['pk:' + m.reqId]: { ...req, frameId: sender.frameId } });
+  else if (req.frameId !== sender.frameId) throw new Error('Nicht erlaubt');
   return req;
 }
 
@@ -236,6 +239,7 @@ async function pkFinish(m, sender) {
   else if (m.action !== 'confirm') result = { error: 'NotAllowedError' };
   else {
     await needSession();
+    await assertVisible(sender, 'passkey');
     result = { credential: req.kind === 'create' ? await pkCreate(req, m.choice) : await pkGet(req, m.choice) };
   }
   await S.set({ ['pkres:' + m.reqId]: { tabId: req.tabId, result } });

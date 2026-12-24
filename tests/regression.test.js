@@ -1,79 +1,10 @@
 // Regressionstests ohne Server: Kontowechsel/Speichern während eines Syncs, Sperren während des
 // Entschlüsselns, eigene Schlüssel pro Eintrag, Passwort-ändern-Formulare, Auswahllisten.
 // Aufruf: node tests/regression.test.js   (braucht extension/wasm aus ./build.sh)
-const fs = require('fs');
 const vm = require('vm');
-const path = require('path');
-const nc = require('crypto');
+const { background, runTests, json, login, wait, read, A, B } = require('./harness');
 
-const DIR = path.join(__dirname, '../extension');
-const EXT = 'ext://rwid/';
-const read = (f) => fs.readFileSync(path.join(DIR, f), 'utf8');
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const store = () => {
-  const d = {};
-  return {
-    d,
-    get: async (k) => (k == null ? { ...d } : typeof k === 'string' ? { [k]: d[k] } : Object.fromEntries(k.map((x) => [x, d[x]]))),
-    set: async (o) => void Object.assign(d, JSON.parse(JSON.stringify(o))),
-    remove: async (k) => void [].concat(k).forEach((x) => delete d[x]),
-  };
-};
-const ev = () => ({ addListener() {} });
-
-// Frische Hintergrundseite mit zwei Konten A und B; `net(url, init)` spielt den Server.
-const A = 'a@x|us';
-const B = 'b@x|us';
-async function background(net) {
-  const browser = {
-    storage: { local: store(), session: store() },
-    runtime: { id: 'rwid', getURL: (p) => EXT + p, onMessage: ev(), onInstalled: ev(), onStartup: ev(), sendMessage: async () => ({}) },
-    alarms: { create() {}, clear: async () => {}, onAlarm: ev() },
-    action: { setBadgeText() {} },
-    commands: { onCommand: ev() },
-  };
-  const ctx = vm.createContext({
-    browser, console, URL, URLSearchParams, TextEncoder, TextDecoder, WebAssembly, structuredClone, FormData, Blob,
-    crypto: nc.webcrypto, atob, btoa, setTimeout, clearTimeout,
-    fetch: async (u, init) => {
-      if (/^https:/.test(String(u))) return net(String(u), init || {});
-      const f = path.join(DIR, String(u).slice(EXT.length));
-      return { arrayBuffer: async () => new Uint8Array(fs.readFileSync(f)), text: async () => fs.readFileSync(f, 'utf8') };
-    },
-  });
-  for (const f of require('./sources').background) vm.runInContext(read(f), ctx, { filename: f });
-  const run = (c) => vm.runInContext(c, ctx);
-  const w = await run('core()');
-  const session = JSON.stringify({ user: w.random_b64(64), orgs: {} });
-  const L = browser.storage.local;
-  const S = browser.storage.session;
-  const server = { region: 'us' };
-  const init = { active: A, accounts: [] };
-  for (const [id, email] of [[A, 'a@x'], [B, 'b@x']]) {
-    init.accounts.push({ id, email, server });
-    init[`a:${id}:account`] = { email, server, kdf: {}, tokens: { access: 'tok-' + email, refresh: 'ref-' + email, exp: Date.now() + 9e6 } };
-    init[`a:${id}:profile`] = { id: email, key: 'KEY-' + email };
-    init[`a:${id}:vault`] = JSON.stringify({ ciphers: [], folders: [], collections: [], sends: [] });
-  }
-  await L.set(init);
-  await S.set({ ['s:' + A]: session });
-  const enc = (id, view) => ({ id, ...JSON.parse(w.encrypt_cipher(session, JSON.stringify(view), 'null')) });
-  const vault = (id = A) => JSON.parse(L.d[`a:${id}:vault`]);
-  return { run, w, L, S, session, enc, vault };
-}
-const json = (o, status = 200) => new Response(JSON.stringify(o), { status });
-const login = (name, password, uri) => ({ type: 1, name, login: { username: 'u', password, uris: [{ uri, match: null }] } });
-
-let n = 0;
-let fails = 0;
-const eq = (a, b, what) => {
-  n++;
-  if (JSON.stringify(a) === JSON.stringify(b)) return;
-  fails++;
-  console.error(`FEHLGESCHLAGEN: ${what}\n  erwartet ${JSON.stringify(b)}\n  erhalten ${JSON.stringify(a)}`);
-};
-
-const tests = {
+runTests('regression', (eq) => ({
   async 'Kontowechsel während eines Syncs'() {
     const t = await background(async (u, i) => {
       await wait(60);
@@ -216,11 +147,12 @@ const tests = {
       const sent = [];
       const form = {};
       const els = fields.map(([type, value, autocomplete = '']) => ({ type, value, autocomplete, form, getAttribute: () => type }));
+      form.querySelector = () => null;
       form.querySelectorAll = (q) => (q.includes('password') ? els.filter((e) => e.type === 'password') : els);
       vm.runInContext(
         read('content.js').replace(/^\uFEFF/, ''),
         vm.createContext({
-          browser: { runtime: { sendMessage: async (m) => void sent.push(m) }, storage: { local: { get: async () => ({ settings: { passkeys: false } }) } } },
+          browser: { runtime: { sendMessage: async (m) => void sent.push(m), onMessage: { addListener() {} } }, storage: { local: { get: async () => ({ settings: { passkeys: false } }) } } },
           addEventListener: (t, f) => (on[t] ??= []).push(f), window: {}, document: form, location: { href: 'https://x.example/' },
         }),
       );
@@ -272,17 +204,4 @@ const tests = {
     eq(pick('4', [['03', 'März'], ['04', 'April']]), '04', 'Monat mit führender Null');
     eq(pick('2030', [['29', '29'], ['30', '30']]), '30', 'zweistelliges Jahr');
   },
-};
-
-(async () => {
-  for (const [name, fn] of Object.entries(tests)) {
-    try {
-      await fn();
-    } catch (e) {
-      fails++;
-      console.error(`FEHLGESCHLAGEN: ${name}: ${e.stack}`);
-    }
-  }
-  console.log(`regression: ${n} Prüfungen, ${fails} fehlgeschlagen`);
-  process.exit(fails ? 1 : 0);
-})();
+}));

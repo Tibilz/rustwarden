@@ -19,7 +19,7 @@ const ok = (c, w) => { console.log((c ? 'OK   ' : 'FAIL ') + w); if (!c) fails++
   await new Promise((r) => server.listening ? r() : server.once('listening', r));
   const site = `http://127.0.0.1:${server.address().port}/`;
   const b = await puppeteer.launch({ executablePath: exe, headless: !!process.env.HEADLESS, pipe: true, enableExtensions: [ext],
-    args: ['--no-first-run', '--window-size=900,700'] });
+    args: [...(process.env.CI ? ['--no-sandbox'] : []), '--no-first-run', '--window-size=900,700'] });
   const swT = await b.waitForTarget((t) => t.type() === 'service_worker' && t.url().endsWith('/sw.js'), { timeout: 15000 });
   const sw = await swT.worker();
   const id = new URL(swT.url()).host;

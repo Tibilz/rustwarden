@@ -2,6 +2,11 @@
 
 // ---------- Einstellungen ----------
 
+function saveExport(x, how) {
+  download(`rustwarden-export-${new Date().toISOString().slice(0, 10)}.json`, x.json, 'application/json');
+  toast(`${x.count} Einträge exportiert (${how})`);
+}
+
 async function viewSettings() {
   let r;
   try {
@@ -123,6 +128,9 @@ async function viewSettings() {
           ? 'Die PIN ist dauerhaft gespeichert. Wer Zugriff auf deine Dateien hat, kann sie offline durchprobieren.'
           : 'Standard: Nach einem Browser-Neustart ist einmal das Master-Passwort nötig. Dauerhaft gespeichert ist der PIN-geschützte Schlüssel offline angreifbar.',
       ),
+      r.idleSupported && toggle('lockOnIdle', 'Bei Bildschirmsperre und Ruhezustand sperren'),
+      el('label', {}, 'Passwort-Check'),
+      act('Passwörter prüfen', () => viewHealth()),
       r.bioSupported && el('label', {}, 'Entsperren mit Touch ID'),
       r.bioSupported &&
         (r.hasBio
@@ -163,6 +171,7 @@ async function viewSettings() {
       section('Benachrichtigungen'),
       toggle('addPrompt', 'Fragen, ob neue Logins hinzugefügt werden sollen'),
       toggle('updatePrompt', 'Fragen, ob geänderte Passwörter aktualisiert werden sollen'),
+      toggle('saveBar', 'Direkt auf der Seite fragen', 'Sonst erscheint nur ein „+“ am Symbol und die Frage im Popup.'),
       toggle('passkeys', 'Passkeys in RustWarden speichern und verwenden'),
       el('label', {}, 'Ausgeschlossene Domains'),
       neverBox,
@@ -232,20 +241,39 @@ async function viewSettings() {
       el(
         'div',
         { class: 'btns', style: 'margin-top:0' },
-        act('Exportieren (JSON)', async () => {
+        act('Exportieren (verschlüsselt)', async () => {
           if (!inTab) return openTab('settings');
           if (!(await askPassword())) return;
-          const x = await send('export');
-          download(`rustwarden-export-${new Date().toISOString().slice(0, 10)}.json`, x.json, 'application/json');
-          toast(`${x.count} Einträge exportiert (unverschlüsselt!)`);
+          const x = await askSecret({
+            text: 'Passwort für die Export-Datei (mindestens 8 Zeichen). Ohne dieses Passwort ist die Datei nicht lesbar.',
+            label: 'Export-Passwort',
+            button: 'Exportieren',
+            repeat: true,
+            submit: (password) => send('export', { password }),
+          });
+          if (x) saveExport(x, 'verschlüsselt');
         }),
-        act('Importieren (JSON)', async () => {
+        act('Exportieren (unverschlüsselt)', async () => {
           if (!inTab) return openTab('settings');
-          const file = await pickFile('.json,application/json');
-          if (!file) return;
-          const x = await send('import', { json: await file.text() });
-          toast(`${x.count} Einträge importiert`);
+          if (!(await askPassword())) return;
+          saveExport(await send('export'), 'unverschlüsselt!');
         }),
+        act('Importieren', async () => {
+          if (!inTab) return openTab('settings');
+          const file = await pickFile('.json,.csv,application/json,text/csv');
+          if (!file) return;
+          const json = await file.text();
+          const x = await send('import', { json }).catch((e) => {
+            if (e.code !== 'needPassword') throw e;
+            return askSecret({ text: e.message, label: 'Export-Passwort', button: 'Importieren', submit: (password) => send('import', { json, password }) });
+          });
+          if (x) toast(`${x.count} Einträge importiert`);
+        }),
+      ),
+      el(
+        'p',
+        { class: 'muted small hint' },
+        'Import: Bitwarden-JSON (auch passwortgeschützt) sowie CSV aus Chrome, Safari, Firefox, Bitwarden, 1Password, LastPass und KeePassXC. CSV-Dateien enthalten Passwörter im Klartext – danach löschen.',
       ),
 
       el('label', {}, 'Tastenkürzel'),
