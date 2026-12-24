@@ -17,8 +17,19 @@
   let last = 0;
   const grab = (root) => {
     const scope = root && root.querySelectorAll ? root : document;
-    const pw = [...scope.querySelectorAll('input[type=password]')].find((e) => e.value);
+    const pws = [...scope.querySelectorAll('input[type=password]')].filter(
+      (e) => e.value && !/one-time-code|cc-csc/.test(e.autocomplete || ''),
+    );
+    const pw = pws[0];
     if (!pw) return;
+    // Mehrere Passwortfelder (Registrieren/Ändern): neu ist das ausgezeichnete, sonst das wiederholte,
+    // sonst das zweite Feld. Das davon abweichende ist das bisherige Passwort.
+    const fresh =
+      pws.find((e) => /new-password/.test(e.autocomplete || '')) ||
+      pws.find((e, i) => pws.some((x, j) => j > i && x.value === e.value)) ||
+      pws[1] ||
+      pw;
+    const old = pws.find((e) => e.value !== fresh.value);
     const now = Date.now();
     if (now - last < 1500) return;
     last = now;
@@ -31,7 +42,7 @@
         break;
       }
     }
-    say({ cmd: 'submitted', url: location.href, username, password: pw.value });
+    say({ cmd: 'submitted', url: location.href, username, password: fresh.value, oldPassword: old ? old.value : '' });
   };
   // Nur echte Nutzeraktionen (isTrusted): eine Seite soll keine Speichern-Abfragen fälschen können.
   addEventListener('submit', (e) => e.isTrusted && grab(e.target), true);

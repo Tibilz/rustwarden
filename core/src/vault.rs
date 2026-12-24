@@ -131,7 +131,8 @@ fn dec_list(v: &mut Value, key: &Key, bad: &mut bool, schema: (&[&str], &[&str])
 }
 
 /// Entschlüsselt einen Eintrag nach dem Bitwarden-Schema. Anhang-Schlüssel bleiben verschlüsselt.
-fn walk(c: &mut Value, key: &Key, bad: &mut bool) {
+/// `own_key`: der Eintrag hat einen eigenen Schlüssel – dann ist die URI-Prüfsumme Pflicht.
+fn walk(c: &mut Value, key: &Key, own_key: bool, bad: &mut bool) {
     let Some(o) = c.as_object_mut() else {
         *bad = true;
         return;
@@ -159,11 +160,14 @@ fn walk(c: &mut Value, key: &Key, bad: &mut bool) {
                 dec_list(u, key, bad, URI);
                 // Prüfsumme wie in den offiziellen Clients: verhindert vertauschte/untergeschobene URIs.
                 for x in u.as_array_mut().into_iter().flatten() {
-                    if let (Some(uri), Some(sum)) = (x["uri"].as_str(), x["uriChecksum"].as_str()) {
-                        if b64(&Sha256::digest(uri.as_bytes())) != sum {
-                            *bad = true;
-                            x["uri"] = Value::Null;
-                        }
+                    let Some(uri) = x["uri"].as_str() else { continue };
+                    let ok = match x["uriChecksum"].as_str() {
+                        Some(sum) => b64(&Sha256::digest(uri.as_bytes())) == sum,
+                        None => !own_key,
+                    };
+                    if !ok {
+                        *bad = true;
+                        x["uri"] = Value::Null;
                     }
                 }
             }
@@ -211,7 +215,7 @@ fn decrypt_item(s: &Session, src: &Value) -> Value {
         o.remove("key");
     }
     match key {
-        Some(k) => walk(&mut c, k, &mut bad),
+        Some(k) => walk(&mut c, k, src["key"].is_string(), &mut bad),
         None => bad = true,
     }
     if bad {

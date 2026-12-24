@@ -126,6 +126,7 @@ cd core && cargo test --release
 node tests/crypto-interop.test.js # WASM core vs. Node.js crypto (needs extension/wasm from ./build.sh)
 node tests/popup-render.test.js   # popup rendering and TOTP auto-copy, no browser needed
 node tests/background-offline.test.js # background script without a server: context menus, identity fill
+node tests/regression.test.js     # sync/lock/account-switch races, item keys, save detection, select boxes
 ./build-chrome.sh && npm i --no-save puppeteer-core && npx @puppeteer/browsers install chrome@stable
 node tests/chrome-smoke.js <path to Chrome for Testing> # Chrome build in a real browser
 ```
@@ -162,7 +163,9 @@ What the client enforces:
 
 - **Untrusted server.** Items are decrypted by schema: every encrypted field must be a valid,
   authenticated EncString (type 2), unknown fields are dropped and URI checksums are verified,
-  so a server cannot inject plaintext such as a different URI. Unauthenticated type 0 data is
+  so a server cannot inject plaintext such as a different URI. New and imported items get their own
+  key (servers reporting version 2024.2.0 or later), so a server cannot move fields such as URIs between
+  them either; see the limitation for older items below. Unauthenticated type 0 data is
   only accepted for legacy keys without a MAC. KDF parameters from the server are bounds-checked
   (PBKDF2 100,000–2,000,000 iterations; Argon2id 2–10 iterations, 16–1024 MiB, parallelism
   1–16) instead of being used blindly. Server URLs must be HTTPS (plain HTTP only for localhost).
@@ -185,6 +188,9 @@ What the client enforces:
 
 Known limitations:
 
+- **Items without their own key** (created by RustWarden before this was added, or by old clients) all
+  share one key. A malicious server could move an encrypted URI, including its checksum, from one such
+  item to another. Editing does not upgrade them; re-creating or re-importing an item does.
 - **Client identification.** Requests identify as the official browser client
   (`Bitwarden-Client-Name: browser`, with a fixed version string in `extension/background.js`),
   because servers may reject unknown clients. Whether bitwarden.com accepts this is untested.

@@ -43,7 +43,7 @@ const realFetch = fetch;
 let fakePrelogin = null; // simuliert einen bösartigen Server, der eine schwache KDF vorgibt
 const ctx = vm.createContext({
   browser, console, URL, URLSearchParams, FormData, Blob, TextEncoder, TextDecoder, WebAssembly, structuredClone,
-  crypto: nc.webcrypto, atob, btoa, setTimeout,
+  crypto: nc.webcrypto, atob, btoa, setTimeout, clearTimeout,
   fetch: async (u, init) =>
     String(u).startsWith(EXT)
       ? {
@@ -164,11 +164,19 @@ async function register(w, email, password, kdf) {
   ok(injected[0].args[0].origin === 'https://login.example.com', 'Ausfüllen ist an die Origin der Seite gebunden');
 
   const { id: folderId } = await call('folder', { name: 'Arbeit' });
+  const stored = () => {
+    const l = browser.storage.local;
+    return l.get(null).then((d) => JSON.parse(d[`a:${d.active}:vault`]).ciphers.find((x) => x.id === id).key);
+  };
+  await call('sync');
+  const ownKey = await stored();
+  ok(/^2\./.test(ownKey || ''), 'neuer Eintrag hat am Server einen eigenen Schlüssel');
   it.login.password = 'zweites'; it.folderId = folderId;
   await call('save', { view: it });
   await call('sync');
   it = (await call('get', { id })).item;
   ok(it.login.password === 'zweites' && it.passwordHistory[0].password === 'erstes' && it.folderId === folderId, 'Bearbeiten: Passwortverlauf + Ordner');
+  ok((await stored()) === ownKey, 'Bearbeiten behält den eigenen Schlüssel');
   ok((await call('list', {})).folders.some((x) => x.name === 'Arbeit'), 'Ordnername entschlüsselt');
 
   for (const [type, key, obj] of [[3, 'card', { cardholderName: 'Bob', number: '4111111111111111', expMonth: '4', expYear: '2030', code: '123' }], [4, 'identity', { firstName: 'Bob', lastName: 'Bau', email: 'b@x.de', postalCode: '10115' }], [2, 'secureNote', { type: 0 }]]) {

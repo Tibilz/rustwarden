@@ -295,6 +295,26 @@ mod tests {
     }
 
     #[test]
+    fn own_key_requires_uri_checksum() {
+        // Mit eigenem Schlüssel muss die Prüfsumme vorhanden sein; alte Einträge ohne Schlüssel bleiben lesbar.
+        let s = test_session();
+        let view = json!({ "type": 1, "name": "x", "login": { "uris": [{ "uri": "https://bank.example" }] } });
+        let mut ck = [0u8; 64];
+        crypto::random(&mut ck).unwrap();
+        let orig = json!({ "key": crypto::encrypt(&ck, &s.user).unwrap() });
+        let mut own = vault::encrypt_cipher(&s, &view, &orig).unwrap();
+        let mut old = vault::encrypt_cipher(&s, &view, &Value::Null).unwrap();
+        let ok = vault::decrypt_vault(&s, &json!({ "ciphers": [own] }));
+        assert_eq!(ok["ciphers"][0]["login"]["uris"][0]["uri"], "https://bank.example");
+        own["login"]["uris"][0]["uriChecksum"] = Value::Null;
+        old["login"]["uris"][0]["uriChecksum"] = Value::Null;
+        let out = vault::decrypt_vault(&s, &json!({ "ciphers": [own, old] }));
+        assert!(out["ciphers"][0]["login"]["uris"][0]["uri"].is_null());
+        assert_eq!(out["ciphers"][0]["decryptError"], true);
+        assert_eq!(out["ciphers"][1]["login"]["uris"][0]["uri"], "https://bank.example");
+    }
+
+    #[test]
     fn encrypt_never_sends_plaintext() {
         // Import mit Zahlen und unbekannten Feldern: alles Geheime wird verschlüsselt, Unbekanntes verworfen.
         let s = test_session();

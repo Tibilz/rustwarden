@@ -59,25 +59,43 @@ async function aid() {
   if (activeId === undefined) activeId = (await lget('active')) || '';
   return activeId;
 }
-const aget = async (k) => lget(`a:${await aid()}:${k}`);
-async function aset(o) {
-  const id = await aid();
+// `id`: Vorgänge mit Netzwerkzugriff merken sich ihr Konto zu Beginn und geben es überall mit – das aktive
+// Konto kann währenddessen wechseln.
+const aget = async (k, id) => lget(`a:${id ?? (await aid())}:${k}`);
+async function aset(o, id) {
+  id ??= await aid();
   const r = {};
   for (const k in o) r[`a:${id}:${k}`] = o[k];
   await L.set(r);
 }
 const adel = async (k) => L.remove(`a:${await aid()}:${k}`);
 const getSession = async () => ((await aid()) ? sget('s:' + (await aid())) : undefined);
-const setSession = async (v) => S.set({ ['s:' + (await aid())]: v });
-async function needSession() {
-  const s = await getSession();
+const setSession = async (v, id) => S.set({ ['s:' + id]: v });
+async function needSession(id) {
+  const s = id ? await sget('s:' + id) : await getSession();
   if (!s) throw new Error('Tresor ist gesperrt');
   return s;
 }
 const accountList = async () => (await lget('accounts')) || [];
+const hasAccount = async (id) => (await accountList()).some((a) => a.id === id);
+
+// Lesen-Ändern-Schreiben an Kontodaten nacheinander ausführen, damit sich nichts gegenseitig überschreibt.
+// Innerhalb von `fn` weder Netzwerkzugriffe noch ein weiteres exclusive().
+let queue = Promise.resolve();
+function exclusive(fn) {
+  const p = queue.then(fn);
+  queue = p.catch(() => {});
+  return p;
+}
+const vaultRev = {}; // Konto → Zähler lokaler Tresor-Änderungen (erkennt Änderungen während eines Syncs)
 
 let wasmReady = null;
 let views = null; // Cache der entschlüsselten Einträge, solange die Page lebt
+let viewsGen = 0;
+function dropViews() {
+  views = null;
+  viewsGen++; // laufende Entschlüsselungen dürfen ihr Ergebnis nicht mehr ablegen
+}
 
 function core() {
   return (wasmReady ??= fetch(browser.runtime.getURL('wasm/rw_core_bg.wasm'))
@@ -319,7 +337,7 @@ async function login(m) {
   const list = (await accountList()).filter((a) => a.id !== id);
   list.push({ id, email: p.email, server: p.server });
   activeId = id;
-  views = null;
+  dropViews();
   await L.set({ active: id, accounts: list });
   await aset({
     account: {
@@ -328,13 +346,13 @@ async function login(m) {
       kdf: p.kdf,
       tokens: { access: b.access_token, refresh: b.refresh_token, exp: Date.now() + (b.expires_in || 3600) * 1000 },
     },
-  });
+  }, id);
   try {
-    await sync();
+    await sync(id);
     const c = await core();
-    await setSession(c.open_session(p.masterKey, JSON.stringify(await aget('profile'))));
+    await setSession(c.open_session(p.masterKey, JSON.stringify(await aget('profile', id))), id);
   } catch (e) {
-    await logout();
+    await logout(id);
     if (prev && prev !== id) await switchTo(prev).catch(() => {});
     throw e;
   }
@@ -357,21 +375,22 @@ async function sendEmailCode() {
   return {};
 }
 
-async function needAccount() {
-  const acc = (await aid()) && (await aget('account'));
+async function needAccount(id) {
+  id ??= await aid();
+  const acc = id && (await aget('account', id));
   if (!acc) throw new Error('Nicht angemeldet');
   return acc;
 }
 
-let refreshing = null;
-async function accessToken(force) {
-  const acc = await needAccount();
+const refreshing = {}; // Konto → laufende Token-Erneuerung
+async function accessToken(force, id) {
+  const acc = await needAccount(id);
   if (!force && Date.now() < acc.tokens.exp - 60000) return acc.tokens.access;
   // Parallele Aufrufe teilen sich einen Refresh (sonst kann ein rotiertes Refresh-Token zum Logout führen).
-  return (refreshing ??= refreshToken(acc).finally(() => (refreshing = null)));
+  return (refreshing[id] ??= refreshToken(acc, id).finally(() => delete refreshing[id]));
 }
 
-async function refreshToken(acc) {
+async function refreshToken(acc, id) {
   const res = await tokenRequest(acc.server, {
     grant_type: 'refresh_token',
     client_id: 'browser',
@@ -379,7 +398,7 @@ async function refreshToken(acc) {
   });
   if (!res.ok) {
     if (res.status === 400 || res.status === 401) {
-      await logout();
+      await logout(id);
       throw new Error('Sitzung abgelaufen, bitte neu anmelden');
     }
     throw new Error(errText(res.body, res.status));
@@ -389,19 +408,22 @@ async function refreshToken(acc) {
     refresh: res.body.refresh_token || acc.tokens.refresh,
     exp: Date.now() + (res.body.expires_in || 3600) * 1000,
   };
-  await aset({ account: acc });
+  await exclusive(async () => {
+    if (await hasAccount(id)) await aset({ account: acc }, id);
+  });
   return acc.tokens.access;
 }
 
-async function api(path, method = 'GET', body) {
-  const acc = await needAccount();
+async function api(path, method = 'GET', body, id) {
+  id ??= await aid();
+  const acc = await needAccount(id);
   const form = typeof FormData !== 'undefined' && body instanceof FormData;
   const call = async (force) =>
     http(urls(acc.server).api + path, {
       method,
       headers: {
         ...HEAD,
-        Authorization: 'Bearer ' + (await accessToken(force)),
+        Authorization: 'Bearer ' + (await accessToken(force, id)),
         ...(body && !form ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body ? (form ? body : JSON.stringify(body)) : undefined,
@@ -412,17 +434,18 @@ async function api(path, method = 'GET', body) {
   return res.body;
 }
 
-async function unlockWith(password) {
-  const acc = await needAccount();
+async function unlockWith(password, id) {
+  const acc = await needAccount(id);
   const c = await core();
   const k = JSON.parse(c.derive_keys(acc.email, password, JSON.stringify(acc.kdf)));
-  return c.open_session(k.masterKey, JSON.stringify(await aget('profile')));
+  return c.open_session(k.masterKey, JSON.stringify(await aget('profile', id)));
 }
 
 // Sperrt immer alle Konten – sonst bliebe ein anderes entsperrtes Konto ohne Sperr-Timer zurück.
 async function lock() {
-  views = null;
+  dropViews();
   for (const a of await accountList()) await S.remove('s:' + a.id);
+  dropViews(); // auch verwerfen, was zwischen den beiden Schritten noch entschlüsselt wurde
   await S.remove(['pendingSave', 'pendingLogin']);
   await browser.alarms.clear('lock');
   setBadge('');
@@ -436,23 +459,27 @@ function notifyLocked() {
   } catch {}
 }
 
-async function logout() {
-  const id = await aid();
-  views = null;
-  if (id) {
+async function logout(id) {
+  id ??= await aid();
+  dropViews();
+  if (id) await S.remove(['s:' + id, 'pin:' + id]);
+  await exclusive(async () => {
+    const list = (await accountList()).filter((a) => a.id !== id);
+    // Ein anderes aktives Konto bleibt aktiv (z. B. wenn die Sitzung eines Kontos im Hintergrund abläuft).
+    const active = await aid();
+    activeId = list.some((a) => a.id === active) ? active : list.length ? list[0].id : '';
+    await L.set({ accounts: list, active: activeId });
+    if (!id) return;
     const all = await L.get(null);
     await L.remove(Object.keys(all).filter((k) => k.startsWith(`a:${id}:`)));
-    await S.remove(['s:' + id, 'pin:' + id]);
-    native({ cmd: 'bioDelete', account: id }).catch(() => {});
     const r = (await lget('remember')) || {};
     if (id in r) {
       delete r[id];
       await L.set({ remember: r });
     }
-  }
-  const list = (await accountList()).filter((a) => a.id !== id);
-  activeId = list.length ? list[0].id : '';
-  await L.set({ accounts: list, active: activeId });
+  });
+  if (id) native({ cmd: 'bioDelete', account: id }).catch(() => {});
+  dropViews();
   await S.remove('pendingSave');
   setBadge('');
   notifyLocked();
@@ -462,7 +489,7 @@ async function logout() {
 async function switchTo(id) {
   if (!(await accountList()).some((a) => a.id === id)) throw new Error('Konto unbekannt');
   activeId = id;
-  views = null;
+  dropViews();
   await L.set({ active: id });
   await S.remove('pendingSave');
   setBadge('');
@@ -483,8 +510,8 @@ function setBadge(text, tabId) {
 
 // ---------- PIN / Touch ID ----------
 
-async function pinKey(pin) {
-  const acc = await needAccount();
+async function pinKey(pin, id) {
+  const acc = await needAccount(id);
   const c = await core();
   return c.stretch_key(JSON.parse(c.derive_keys(acc.email, 'pin:' + pin, JSON.stringify(acc.kdf))).masterKey);
 }
@@ -516,12 +543,13 @@ async function setPin(m) {
 }
 
 async function unlockPin(m) {
+  const id = await aid();
   const blob = await pinBlob();
   if (!blob) throw new Error('Keine PIN eingerichtet');
   const c = await core();
   let session;
   try {
-    session = c.text_decrypt(await pinKey(String(m.pin || '')), blob);
+    session = c.text_decrypt(await pinKey(String(m.pin || ''), id), blob);
   } catch {
     // Zähler auf der Festplatte: ein Browser-Neustart setzt ihn nicht zurück.
     const n = ((await aget('pinFail')) || 0) + 1;
@@ -534,7 +562,7 @@ async function unlockPin(m) {
     throw new Error(`Falsche PIN (${5 - n} Versuche übrig)`);
   }
   await adel('pinFail');
-  await afterUnlock(session);
+  await afterUnlock(session, id);
   return {};
 }
 
@@ -550,9 +578,10 @@ async function bioEnable() {
 }
 
 async function unlockBio() {
+  const id = await aid();
   const blob = await aget('bio');
   if (!blob) throw new Error('Touch ID ist nicht eingerichtet');
-  const r = await native({ cmd: 'bioGet', account: await aid() });
+  const r = await native({ cmd: 'bioGet', account: id });
   const c = await core();
   let session;
   try {
@@ -561,13 +590,13 @@ async function unlockBio() {
     await adel('bio');
     throw new Error('Touch-ID-Schlüssel passt nicht mehr – bitte neu einrichten');
   }
-  await afterUnlock(session);
+  await afterUnlock(session, id);
   return {};
 }
 
-async function afterUnlock(session) {
-  await setSession(session);
-  views = null;
+async function afterUnlock(session, id) {
+  await setSession(session, id);
+  dropViews();
   scheduleMenus();
   await touch();
   syncInBackground();
@@ -575,8 +604,24 @@ async function afterUnlock(session) {
 
 // ---------- Tresor ----------
 
-async function sync() {
-  const d = await api('/sync');
+async function sync(id) {
+  id ??= await aid();
+  // Wird der Tresor lokal geändert, während die Antwort unterwegs ist, wäre sie veraltet: erneut abrufen.
+  for (let i = 0; i < 3; i++) {
+    const rev = vaultRev[id];
+    const d = await api('/sync', 'GET', undefined, id);
+    const done = await exclusive(async () => {
+      if (!(await hasAccount(id))) return true; // inzwischen abgemeldet
+      if (vaultRev[id] !== rev) return false;
+      await storeSync(d, id);
+      return true;
+    });
+    if (done) return;
+  }
+  throw new Error('Der Tresor wurde währenddessen geändert – bitte erneut synchronisieren');
+}
+
+async function storeSync(d, id) {
   const p = d.profile || {};
   const profile = {
     id: p.id,
@@ -599,8 +644,8 @@ async function sync() {
       sends: d.sends || [],
     }),
     lastSync: Date.now(),
-  });
-  views = null;
+  }, id);
+  dropViews();
   scheduleMenus();
 }
 
@@ -611,11 +656,15 @@ function syncInBackground() {
 }
 
 async function getViews() {
-  if (views) return views;
-  const session = await needSession();
+  const id = await aid();
+  const session = await needSession(id); // immer prüfen: der Cache allein berechtigt nicht zum Lesen
+  if (views && views.id === id) return views.data;
+  const gen = viewsGen;
   const c = await core();
-  views = JSON.parse(c.decrypt_vault(session, (await aget('vault')) || '{}'));
-  return views;
+  const data = JSON.parse(c.decrypt_vault(session, (await aget('vault', id)) || '{}'));
+  await needSession(id); // währenddessen gesperrt?
+  if (gen === viewsGen) views = { id, data };
+  return data;
 }
 
 async function getView(id) {
@@ -624,21 +673,26 @@ async function getView(id) {
   return v;
 }
 
-async function rawVault() {
-  return JSON.parse((await aget('vault')) || '{"ciphers":[],"folders":[],"collections":[],"sends":[]}');
+async function rawVault(id) {
+  return JSON.parse((await aget('vault', id)) || '{"ciphers":[],"folders":[],"collections":[],"sends":[]}');
 }
 
-async function rawCipher(id) {
-  const c = (await rawVault()).ciphers.find((x) => x.id === id);
+async function rawCipher(id, acc) {
+  const c = (await rawVault(acc)).ciphers.find((x) => x.id === id);
   if (!c) throw new Error('Eintrag nicht gefunden');
   return c;
 }
 
-async function patchVault(fn) {
-  const vault = await rawVault();
-  fn(vault);
-  await aset({ vault: JSON.stringify(vault) });
-  views = null;
+async function patchVault(fn, id) {
+  id ??= await aid();
+  await exclusive(async () => {
+    if (!(await hasAccount(id))) return;
+    const vault = await rawVault(id);
+    fn(vault);
+    vaultRev[id] = (vaultRev[id] || 0) + 1;
+    await aset({ vault: JSON.stringify(vault) }, id);
+  });
+  dropViews();
   scheduleMenus();
 }
 
@@ -648,12 +702,38 @@ function upsert(vault, cipher) {
   else vault.ciphers.push(cipher);
 }
 
+// Neue Einträge bekommen einen eigenen Schlüssel: dann kann ein Server keine Felder (z. B. URLs) zwischen
+// Einträgen vertauschen. Server vor 2024.2.0 würden ihn verwerfen – im Zweifel ohne eigenen Schlüssel.
+async function itemKeysSupported(id) {
+  const known = await aget('itemKeys', id);
+  if (known && Date.now() - known.ts < 86400000) return known.on;
+  let cfg;
+  try {
+    cfg = (await api('/config', 'GET', undefined, id)) || {};
+  } catch {
+    return false;
+  }
+  const [y, m] = String(cfg.version || '').split('.').map(Number);
+  const on = (y > 2024 || (y === 2024 && m >= 2)) && (cfg.featureStates || {})['cipher-key-encryption'] !== false;
+  await aset({ itemKeys: { on, ts: Date.now() } }, id);
+  return on;
+}
+
+// „Original“ für encrypt_cipher bei Neuanlage: enthält nur den frischen Eintragsschlüssel.
+function freshKey(c, session, orgId) {
+  const s = JSON.parse(session);
+  const base = orgId ? s.orgs[orgId] : s.user;
+  if (!base) throw new Error('Organisationsschlüssel fehlt');
+  return { organizationId: orgId || null, key: c.key_encrypt(base, c.random_b64(64)) };
+}
+
 async function saveCipher(view) {
-  const session = await needSession();
+  const acc = await aid();
+  const session = await needSession(acc);
   const c = await core();
   let orig = null;
   if (view.id) {
-    orig = await rawCipher(view.id);
+    orig = await rawCipher(view.id, acc);
     const old = await getView(view.id);
     if (view.type === 1 && old.login && old.login.password && old.login.password !== (view.login || {}).password) {
       const now = new Date().toISOString();
@@ -663,46 +743,55 @@ async function saveCipher(view) {
       ].slice(0, 5);
       view.login.passwordRevisionDate = now;
     }
-  }
-  const req = JSON.parse(c.encrypt_cipher(session, JSON.stringify(view), JSON.stringify(orig)));
-  req.encryptedFor = ((await aget('profile')) || {}).id; // von aktuellen Servern verlangt
+  } else if (await itemKeysSupported(acc)) orig = freshKey(c, session, view.organizationId);
+  const encryptedFor = ((await aget('profile', acc)) || {}).id; // von aktuellen Servern verlangt
+  const encrypt = (o) => ({ ...JSON.parse(c.encrypt_cipher(session, JSON.stringify(view), JSON.stringify(o))), encryptedFor });
+  const req = encrypt(orig);
   let saved;
-  if (view.id) saved = await api('/ciphers/' + view.id, 'PUT', req);
+  if (view.id) saved = await api('/ciphers/' + view.id, 'PUT', req, acc);
   else if (view.organizationId) {
     if (!(view.collectionIds || []).length) throw new Error('Bitte mindestens eine Sammlung wählen');
-    saved = await api('/ciphers/create', 'POST', { cipher: req, collectionIds: view.collectionIds });
-  } else saved = await api('/ciphers', 'POST', req);
-  await patchVault((v) => upsert(v, saved));
+    saved = await api('/ciphers/create', 'POST', { cipher: req, collectionIds: view.collectionIds }, acc);
+  } else saved = await api('/ciphers', 'POST', req, acc);
+  if (!view.id && req.key && !saved.key) {
+    // Server hat den Schlüssel verworfen – der Eintrag wäre unlesbar: ohne eigenen Schlüssel neu ablegen.
+    await aset({ itemKeys: { on: false, ts: Date.now() } }, acc);
+    saved = await api('/ciphers/' + saved.id, 'PUT', encrypt({ organizationId: view.organizationId, revisionDate: saved.revisionDate }), acc);
+  }
+  await patchVault((v) => upsert(v, saved), acc);
   return { id: saved.id };
 }
 
 async function deleteCipher(id) {
+  const acc = await aid();
   const v = await getView(id);
   if (v.deletedDate) {
-    await api('/ciphers/' + id, 'DELETE');
+    await api('/ciphers/' + id, 'DELETE', undefined, acc);
     await patchVault((vault) => {
       vault.ciphers = vault.ciphers.filter((x) => x.id !== id);
-    });
+    }, acc);
   } else {
-    await api('/ciphers/' + id + '/delete', 'PUT');
+    await api('/ciphers/' + id + '/delete', 'PUT', undefined, acc);
     await patchVault((vault) => {
       const c = vault.ciphers.find((x) => x.id === id);
       if (c) c.deletedDate = new Date().toISOString();
-    });
+    }, acc);
   }
   return {};
 }
 
 async function restoreCipher(id) {
-  const saved = await api('/ciphers/' + id + '/restore', 'PUT');
-  await patchVault((v) => upsert(v, saved));
+  const acc = await aid();
+  const saved = await api('/ciphers/' + id + '/restore', 'PUT', undefined, acc);
+  await patchVault((v) => upsert(v, saved), acc);
   return {};
 }
 
 async function createFolder(name) {
+  const acc = await aid();
   const c = await core();
-  const f = await api('/folders', 'POST', { name: c.encrypt_text(await needSession(), name) });
-  await patchVault((v) => v.folders.push(f));
+  const f = await api('/folders', 'POST', { name: c.encrypt_text(await needSession(acc), name) }, acc);
+  await patchVault((v) => v.folders.push(f), acc);
   return { id: f.id };
 }
 
@@ -729,7 +818,7 @@ async function fetchBytes(url) {
   }
 }
 
-async function uploadBlob(r, path, data, name) {
+async function uploadBlob(r, path, data, name, id) {
   if (r.fileUploadType === 1 && r.url) {
     const res = await fetch(r.url, { method: 'PUT', headers: { 'x-ms-blob-type': 'BlockBlob' }, body: data });
     if (!res.ok) throw new Error(`Upload fehlgeschlagen (HTTP ${res.status})`);
@@ -737,7 +826,7 @@ async function uploadBlob(r, path, data, name) {
   }
   const fd = new FormData();
   fd.append('data', new Blob([data], { type: 'application/octet-stream' }), name);
-  await api(path, 'POST', fd);
+  await api(path, 'POST', fd, id);
 }
 
 async function attGet(m) {
@@ -754,9 +843,10 @@ async function attGet(m) {
 }
 
 async function attAdd(m) {
+  const acc = await aid();
   const c = await core();
-  const session = await needSession();
-  const ck = c.cipher_key(session, JSON.stringify(await rawCipher(m.id)));
+  const session = await needSession(acc);
+  const ck = c.cipher_key(session, JSON.stringify(await rawCipher(m.id, acc)));
   const raw = c.random_b64(64);
   const data = c.buf_encrypt(raw, fromB64(m.b64));
   const fileName = c.text_encrypt(ck, m.name);
@@ -765,19 +855,20 @@ async function attAdd(m) {
     fileName,
     fileSize: data.length,
     adminRequest: false,
-  });
-  await uploadBlob(r, `/ciphers/${m.id}/attachment/${r.attachmentId}`, data, fileName);
-  const fresh = await api('/ciphers/' + m.id);
-  await patchVault((v) => upsert(v, fresh));
+  }, acc);
+  await uploadBlob(r, `/ciphers/${m.id}/attachment/${r.attachmentId}`, data, fileName, acc);
+  const fresh = await api('/ciphers/' + m.id, 'GET', undefined, acc);
+  await patchVault((v) => upsert(v, fresh), acc);
   return {};
 }
 
 async function attDel(m) {
-  await api(`/ciphers/${m.id}/attachment/${m.attId}`, 'DELETE');
+  const acc = await aid();
+  await api(`/ciphers/${m.id}/attachment/${m.attId}`, 'DELETE', undefined, acc);
   await patchVault((v) => {
     const c = v.ciphers.find((x) => x.id === m.id);
     if (c) c.attachments = (c.attachments || []).filter((a) => a.id !== m.attId);
-  });
+  }, acc);
   return {};
 }
 
@@ -816,13 +907,15 @@ async function sendsList() {
 }
 
 async function sendSave(m) {
+  const id = await aid();
   const c = await core();
-  const uk = JSON.parse(await needSession()).user;
+  const uk = JSON.parse(await needSession(id)).user;
   if (!m.name) throw new Error('Name fehlt');
   const seed = c.random_b64(16);
   const k = c.send_key(seed);
   const body = {
     type: m.file ? 1 : 0,
+    authType: 2, // ohne Passwort/E-Mail-Prüfung; von aktuellen Servern verlangt
     key: c.key_encrypt(uk, seed),
     name: c.text_encrypt(k, m.name),
     notes: null,
@@ -839,22 +932,23 @@ async function sendSave(m) {
     const fileName = c.text_encrypt(k, m.file.name);
     body.file = { fileName };
     body.fileLength = data.length;
-    const r = await api('/sends/file/v2', 'POST', body);
+    const r = await api('/sends/file/v2', 'POST', body, id);
     saved = r.sendResponse;
-    await uploadBlob(r, `/sends/${saved.id}/file/${saved.file.id}`, data, fileName);
+    await uploadBlob(r, `/sends/${saved.id}/file/${saved.file.id}`, data, fileName, id);
   } else {
     if (!m.text) throw new Error('Text fehlt');
     body.text = { text: c.text_encrypt(k, m.text), hidden: !!m.hidden };
-    saved = await api('/sends', 'POST', body);
+    saved = await api('/sends', 'POST', body, id);
   }
-  await patchVault((v) => (v.sends = [...(v.sends || []), saved]));
-  const acc = await needAccount();
+  await patchVault((v) => (v.sends = [...(v.sends || []), saved]), id);
+  const acc = await needAccount(id);
   return { url: sendUrl(acc.server, saved.accessId, b64url(seed)) };
 }
 
 async function sendDelete(m) {
-  await api('/sends/' + m.id, 'DELETE');
-  await patchVault((v) => (v.sends = (v.sends || []).filter((s) => s.id !== m.id)));
+  const acc = await aid();
+  await api('/sends/' + m.id, 'DELETE', undefined, acc);
+  await patchVault((v) => (v.sends = (v.sends || []).filter((s) => s.id !== m.id)), acc);
   return {};
 }
 
@@ -891,6 +985,7 @@ async function exportVault() {
 }
 
 async function importVault(m) {
+  const acc = await aid();
   let d;
   try {
     d = JSON.parse(m.json);
@@ -900,19 +995,20 @@ async function importVault(m) {
   if (d.encrypted) throw new Error('Verschlüsselte Exporte werden nicht unterstützt');
   if (!Array.isArray(d.items)) throw new Error('Kein Bitwarden-JSON-Export (items fehlt)');
   const c = await core();
-  const session = await needSession();
+  const session = await needSession(acc);
   const folders = Array.isArray(d.folders) ? d.folders.filter((f) => f && f.name) : [];
   const folderIndex = new Map(folders.map((f, i) => [f.id, i]));
   const ciphers = [];
   const folderRelationships = [];
-  const userId = ((await aget('profile')) || {}).id;
+  const userId = ((await aget('profile', acc)) || {}).id;
+  const ownKeys = await itemKeysSupported(acc);
   for (const it of d.items) {
     if (!it || ![1, 2, 3, 4, 5].includes(it.type)) continue;
     const view = { ...it, id: undefined, organizationId: null, folderId: null, collectionIds: null, name: it.name || '(ohne Namen)' };
     if (view.login && Array.isArray(view.login.fido2Credentials)) {
       view.login = { ...view.login, newFido2Credentials: view.login.fido2Credentials }; // Passkeys mit importieren
     }
-    ciphers.push({ ...JSON.parse(c.encrypt_cipher(session, JSON.stringify(view), 'null')), encryptedFor: userId });
+    ciphers.push({ ...JSON.parse(c.encrypt_cipher(session, JSON.stringify(view), JSON.stringify(ownKeys ? freshKey(c, session) : null))), encryptedFor: userId });
     if (folderIndex.has(it.folderId)) folderRelationships.push({ key: ciphers.length - 1, value: folderIndex.get(it.folderId) });
   }
   if (!ciphers.length) throw new Error('Keine importierbaren Einträge gefunden');
@@ -920,8 +1016,8 @@ async function importVault(m) {
     ciphers,
     folders: folders.map((f) => ({ name: c.encrypt_text(session, f.name) })),
     folderRelationships,
-  });
-  await sync();
+  }, acc);
+  await sync(acc);
   return { count: ciphers.length };
 }
 
@@ -1126,7 +1222,9 @@ async function evalPending() {
   const userOf = (v) => (v.login.username || '').toLowerCase();
   if (logins.some((v) => v.login.password === p.password && (!u || userOf(v) === u))) return drop();
   const host = new URL(p.url).hostname;
-  const hit = u ? logins.find((v) => userOf(v) === u) : logins.length === 1 ? logins[0] : null;
+  // Passwort-ändern-Seiten zeigen oft keinen Benutzernamen: dann über das bisherige Passwort zuordnen.
+  const byOld = p.oldPassword ? logins.filter((v) => v.login.password === p.oldPassword) : [];
+  const hit = u ? logins.find((v) => userOf(v) === u) : byOld.length === 1 ? byOld[0] : logins.length === 1 ? logins[0] : null;
   const st = await settings();
   if (hit ? !st.updatePrompt : !st.addPrompt) return drop();
   setBadge('+');
@@ -1239,10 +1337,11 @@ function fillPage(d) {
     if (v == null || v === '') return false;
     v = String(v);
     if (e.tagName === 'SELECT') {
-      const cands = [v, v.replace(/^0/, ''), v.padStart(2, '0'), v.slice(-2)].map((x) => x.toLowerCase());
-      const o = [...e.options].find(
-        (o) => cands.includes(o.value.trim().toLowerCase()) || cands.includes(o.text.trim().toLowerCase()),
-      );
+      // Andere Schreibweisen (04/4, 2030/30) nur für Zahlen: aus „Spain“ würde sonst über „in“ India.
+      const cands = /^\d+$/.test(v) ? [v, v.replace(/^0/, ''), v.padStart(2, '0'), v.slice(-2)] : [v.trim().toLowerCase()];
+      const o = cands
+        .map((c) => [...e.options].find((o) => o.value.trim().toLowerCase() === c || o.text.trim().toLowerCase() === c))
+        .find(Boolean);
       if (!o) return false;
       e.value = o.value;
     } else {
@@ -1630,7 +1729,8 @@ const handlers = {
     return {};
   },
   async unlock(m) {
-    await afterUnlock(await unlockWith(m.password));
+    const id = await aid();
+    await afterUnlock(await unlockWith(m.password, id), id);
     return {};
   },
   unlockPin,
@@ -1846,7 +1946,13 @@ async function onSubmitted(m, sender) {
   if (typeof m.password !== 'string' || !m.password || m.password.length > 1000 || !/^https?:/.test(url)) return;
   if (excluded(url, st.neverDomains)) return;
   await S.set({
-    pendingSave: { url, username: String(m.username || '').slice(0, 500), password: m.password, ts: Date.now() },
+    pendingSave: {
+      url,
+      username: String(m.username || '').slice(0, 500),
+      password: m.password,
+      oldPassword: String(m.oldPassword || '').slice(0, 1000),
+      ts: Date.now(),
+    },
   });
   if (await getSession()) await evalPending().catch(() => {});
 }
@@ -1900,8 +2006,7 @@ browser.runtime.onMessage.addListener((m, sender, respond) => {
 
 async function logoutAll() {
   for (const a of await accountList()) {
-    await switchTo(a.id);
-    await logout();
+    await logout(a.id);
   }
 }
 
