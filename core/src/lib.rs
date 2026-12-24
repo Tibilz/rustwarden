@@ -28,6 +28,15 @@ pub fn derive_keys(email: &str, password: &str, kdf: &str) -> Result<String, JsE
     })())
 }
 
+/// Schlüssel für passwortgeschützte Exporte (Bitwarden-Format), als Base64.
+#[wasm_bindgen]
+pub fn export_key(password: &str, salt: &str, kdf: &str) -> Result<String, JsError> {
+    js((|| {
+        let mk = crypto::derive_key(salt, password, &parse(kdf)?)?;
+        Ok(crypto::b64(&crypto::stretch(&mk)?.to_bytes()))
+    })())
+}
+
 /// -> Sitzungs-JSON { user, orgs }
 #[wasm_bindgen]
 pub fn open_session(master_key: &str, profile: &str) -> Result<String, JsError> {
@@ -292,6 +301,26 @@ mod tests {
         assert!(out["ciphers"][0].get("decryptError").is_none());
         assert!(out["ciphers"][1]["login"]["uris"][0]["uri"].is_null());
         assert_eq!(out["ciphers"][1]["decryptError"], true);
+    }
+
+    #[test]
+    fn own_key_requires_uri_checksum() {
+        // Mit eigenem Schlüssel muss die Prüfsumme vorhanden sein; alte Einträge ohne Schlüssel bleiben lesbar.
+        let s = test_session();
+        let view = json!({ "type": 1, "name": "x", "login": { "uris": [{ "uri": "https://bank.example" }] } });
+        let mut ck = [0u8; 64];
+        crypto::random(&mut ck).unwrap();
+        let orig = json!({ "key": crypto::encrypt(&ck, &s.user).unwrap() });
+        let mut own = vault::encrypt_cipher(&s, &view, &orig).unwrap();
+        let mut old = vault::encrypt_cipher(&s, &view, &Value::Null).unwrap();
+        let ok = vault::decrypt_vault(&s, &json!({ "ciphers": [own] }));
+        assert_eq!(ok["ciphers"][0]["login"]["uris"][0]["uri"], "https://bank.example");
+        own["login"]["uris"][0]["uriChecksum"] = Value::Null;
+        old["login"]["uris"][0]["uriChecksum"] = Value::Null;
+        let out = vault::decrypt_vault(&s, &json!({ "ciphers": [own, old] }));
+        assert!(out["ciphers"][0]["login"]["uris"][0]["uri"].is_null());
+        assert_eq!(out["ciphers"][0]["decryptError"], true);
+        assert_eq!(out["ciphers"][1]["login"]["uris"][0]["uri"], "https://bank.example");
     }
 
     #[test]

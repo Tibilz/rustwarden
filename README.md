@@ -19,8 +19,8 @@ The goal is a client that costs almost nothing while you are not using it:
 - **Idle means idle.** The background page is non-persistent. Keys live in `storage.session`
   (memory only), the encrypted vault in `storage.local`, and the WASM core is loaded only when
   cryptography is actually needed.
-- **Little per-page work.** One small content script in the top frame: it reads one setting,
-  optionally loads the passkey bridge, and registers a few passive listeners. Autofill is
+- **Little per-page work.** One small content script in the top frame registers a few passive listeners, plus
+  the passkey bridge. Autofill is
   injected on demand, not kept in every page.
 - **No framework** in the popup.
 
@@ -35,7 +35,8 @@ The goal is a client that costs almost nothing while you are not using it:
 - Autofill for logins (including TOTP) via popup, keyboard shortcut (⌘⇧L) or context menu;
   personal data (identities) and cards via popup or the context menus "Identität ausfüllen" /
   "Karte ausfüllen"
-- Offer to save new or changed logins
+- Offer to save new or changed logins, directly on the page or in the popup
+- Password check: weak and reused passwords, and (on request) known data leaks via Have I Been Pwned
 - Passkeys (WebAuthn, ES256): create, store in the vault, sign in
 - Attachments: upload, download, delete
 - Send: text and file
@@ -43,7 +44,9 @@ The goal is a client that costs almost nothing while you are not using it:
 - Generator: passwords, passphrases (EFF word list), usernames
 - Unlock with master password, PIN or Touch ID; auto-lock timer; master password re-prompt
 - Multiple accounts
-- Export / import (unencrypted Bitwarden JSON)
+- Export as Bitwarden JSON, password-protected or unencrypted; import of both, and of CSV files from Chrome,
+  Safari, Firefox, Bitwarden, 1Password, LastPass and KeePassXC
+- Locks when the screen locks (Chrome; Safari has no API for it) and when the auto-lock time passed during sleep
 - Optional, off by default because they cost performance: inline menu below login fields,
   match counter on the toolbar icon, autofill on page load
 
@@ -53,7 +56,7 @@ The goal is a client that costs almost nothing while you are not using it:
 - Live sync via push notifications (sync happens on unlock, when the popup opens with stale
   data, and via the sync button)
 - Offline changes: saving requires the server to be reachable
-- Collection management, encrypted exports, password-protected Sends, email forwarding services
+- Collection management, account-restricted encrypted exports, password-protected Sends, email forwarding services
 - Accounts using the newer account key format (encryption type 7)
 - Passkey limitations: one passkey per item, ES256 only, conditional mediation (autofill
   suggestions) is left to Safari
@@ -112,7 +115,7 @@ holds the copied value.
 | Path | Purpose |
 | --- | --- |
 | `core/` | Rust crate: KDF, EncString encryption (AES-256-CBC + HMAC-SHA256), RSA-OAEP, vault encryption/decryption, TOTP, generators. Stateless, JSON in/out. |
-| `extension/` | The web extension: background page, popup, content script, inline menu and passkey dialog. |
+| `extension/` | The web extension: background scripts (`bg/`, listed in the manifest), popup (`popup/`), content script, and the in-page windows (inline menu, save prompt, passkey dialog). |
 | `chrome/` | Chrome-only files: `browser` shim, service-worker entry, offscreen document for clipboard clearing, manifest transform used by `build-chrome.sh`. |
 | `native/` | Swift handler for Touch ID (keychain-backed unlock secret) and clipboard clearing. Copied into the Xcode project by `build.sh`. |
 | `tests/e2e.js` | End-to-end test that loads the unmodified background script into a Node VM and runs it against a real server. |
@@ -126,8 +129,11 @@ cd core && cargo test --release
 node tests/crypto-interop.test.js # WASM core vs. Node.js crypto (needs extension/wasm from ./build.sh)
 node tests/popup-render.test.js   # popup rendering and TOTP auto-copy, no browser needed
 node tests/background-offline.test.js # background script without a server: context menus, identity fill
+node tests/features.test.js       # password check, export/import, save prompt, locking
+node tests/regression.test.js     # sync/lock/account-switch races, item keys, save detection, select boxes
 ./build-chrome.sh && npm i --no-save puppeteer-core && npx @puppeteer/browsers install chrome@stable
-node tests/chrome-smoke.js <path to Chrome for Testing> # Chrome build in a real browser
+node tests/chrome-smoke.js <path to Chrome for Testing> # Chrome build in a real browser (clears the clipboard; KEEP_CLIPBOARD=1 skips that)
+node tests/chrome-page.js <path to Chrome for Testing>  # filling, save prompt, clickjacking attacks (HEADLESS=1: no window)
 ```
 
 The end-to-end test needs a **throwaway** Vaultwarden with open registration. It creates two
@@ -162,7 +168,9 @@ What the client enforces:
 
 - **Untrusted server.** Items are decrypted by schema: every encrypted field must be a valid,
   authenticated EncString (type 2), unknown fields are dropped and URI checksums are verified,
-  so a server cannot inject plaintext such as a different URI. Unauthenticated type 0 data is
+  so a server cannot inject plaintext such as a different URI. New and imported items get their own
+  key (servers reporting version 2024.2.0 or later), so a server cannot move fields such as URIs between
+  them either; see the limitation for older items below. Unauthenticated type 0 data is
   only accepted for legacy keys without a MAC. KDF parameters from the server are bounds-checked
   (PBKDF2 100,000–2,000,000 iterations; Argon2id 2–10 iterations, 16–1024 MiB, parallelism
   1–16) instead of being used blindly. Server URLs must be HTTPS (plain HTTP only for localhost).
@@ -172,8 +180,11 @@ What the client enforces:
 - **Filling** is bound to the origin the entry was chosen for: if the page navigates in between,
   nothing is filled. Credentials saved for `https` are not filled into an `http` page without
   explicit confirmation. Cross-origin frames are never filled.
-- **In-page frames.** The inline menu only works with a one-time token handed out by the content
-  script, so other pages or iframes cannot embed it. Passkey options from the page are
+- **In-page frames.** The inline menu, save prompt and passkey dialog sit in a closed shadow root in the
+  browser's top layer. Each works with a token bound to the first frame that uses it, so pages cannot embed
+  copies. Before acting on a click the extension checks that the window is unmodified and not covered
+  (Chromium also reports actual on-screen visibility; Safari cannot, so an overlay that lets clicks through
+  may go unnoticed there). Passkey options from the page are
   sanitized and size-limited, and a passkey is never replaced by one for a different rpId.
 - **Locking.** Locking always locks all accounts. Background activity (TOTP countdown, status
   checks, embedded menus) does not extend the auto-lock timer. Open popups discard their data
@@ -185,8 +196,11 @@ What the client enforces:
 
 Known limitations:
 
+- **Items without their own key** (created by RustWarden before this was added, or by old clients) all
+  share one key. A malicious server could move an encrypted URI, including its checksum, from one such
+  item to another. Editing does not upgrade them; re-creating or re-importing an item does.
 - **Client identification.** Requests identify as the official browser client
-  (`Bitwarden-Client-Name: browser`, with a fixed version string in `extension/background.js`),
+  (`Bitwarden-Client-Name: browser`, with a fixed version string in `extension/bg/core.js`),
   because servers may reject unknown clients. Whether bitwarden.com accepts this is untested.
 - **Session key in memory.** While unlocked, the decrypted vault key is kept in the browser's
   session storage (RAM only) so the background page can unload. Access and refresh tokens are
@@ -197,8 +211,7 @@ Known limitations:
 - **Touch ID** is a UI gate: the unlock secret lives in the regular login keychain without a
   biometric access-control flag (that would require a provisioning profile).
 - **Passkeys.** An unlocked vault counts as user verification; there is no extra prompt per
-  sign-in. The confirmation dialog is an iframe inside the page, which the page could try to
-  overlay. Interoperability with the official apps has not been verified.
+  sign-in. Interoperability with the official apps has not been verified.
 - **"Starts with" and regex matching** behave like Bitwarden: `https://bank.com` as a "starts
   with" rule also matches `https://bank.com.evil.io`. Use base-domain or host matching unless
   you need these.
@@ -206,7 +219,12 @@ Known limitations:
   off by default.
 - **Autofill on page load** is off by default and limited to HTTPS; enabling it is a trade-off
   you should understand.
-- **Exports are unencrypted.**
+- **Unencrypted exports and CSV files** contain all passwords in plain text; prefer the password-protected export.
+- **Content script storage access (Safari).** In Chrome, content scripts cannot read the extension's storage. In
+  Safari the content script still reads its settings there, so a compromised page process could reach the
+  stored access tokens and the encrypted vault.
+- **Data-leak check** sends the first five characters of each password's SHA-1 hash to api.pwnedpasswords.com,
+  only when you press the button.
 
 ## Credits
 

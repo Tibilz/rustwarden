@@ -31,7 +31,7 @@
   }
   const button = (label, fn, primary) => {
     const b = el('button', primary ? 'primary' : '', label);
-    b.onclick = fn;
+    b.onclick = guarded(fn);
     return b;
   };
 
@@ -51,7 +51,7 @@
     return size();
   }
 
-  const fallback = button('Safari verwenden', () => finish('fallback'));
+  const fallback = button(globalThis.RW_PLATFORM === 'chrome' ? 'Browser verwenden' : 'Safari verwenden', () => finish('fallback'));
   const cancel = button('Abbrechen', () => finish('cancel'));
   const btns = el('div', 'btns');
 

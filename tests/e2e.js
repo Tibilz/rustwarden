@@ -1,4 +1,4 @@
-// End-to-End-Test: lädt extension/background.js unverändert in eine Node-VM mit nachgebildeter
+// End-to-End-Test: lädt die Hintergrundskripte (extension/bg/) unverändert in eine Node-VM mit nachgebildeter
 // browser.*-API und fährt ihn gegen ein echtes Vaultwarden.
 const fs = require('fs');
 const vm = require('vm');
@@ -37,13 +37,14 @@ const browser = {
   tabs: {
     query: async () => (activeTab ? [activeTab] : []),
     get: async (id) => tabsById[id] || { id, url: 'about:blank' },
+    sendMessage: async (id, m) => (m.evt === 'frameCheck' ? { ok: true } : undefined),
   },
 };
 const realFetch = fetch;
 let fakePrelogin = null; // simuliert einen bösartigen Server, der eine schwache KDF vorgibt
 const ctx = vm.createContext({
   browser, console, URL, URLSearchParams, FormData, Blob, TextEncoder, TextDecoder, WebAssembly, structuredClone,
-  crypto: nc.webcrypto, atob, btoa, setTimeout,
+  crypto: nc.webcrypto, atob, btoa, setTimeout, clearTimeout,
   fetch: async (u, init) =>
     String(u).startsWith(EXT)
       ? {
@@ -54,7 +55,7 @@ const ctx = vm.createContext({
         ? new Response(JSON.stringify(fakePrelogin), { status: 200, headers: { 'Content-Type': 'application/json' } })
         : realFetch(u, init),
 });
-for (const f of ['wasm/rw_core.js', 'background.js']) vm.runInContext(fs.readFileSync(`${EXT_DIR}/${f}`, 'utf8'), ctx, { filename: f });
+for (const f of require('./sources').background) vm.runInContext(fs.readFileSync(`${EXT_DIR}/${f}`, 'utf8'), ctx, { filename: f });
 vm.runInContext('globalThis.__core = core; globalThis.__fillPage = fillPage;', ctx);
 
 // fillPage in einer nachgebildeten Seite ausführen (Origin + ein Passwortfeld).
@@ -164,11 +165,19 @@ async function register(w, email, password, kdf) {
   ok(injected[0].args[0].origin === 'https://login.example.com', 'Ausfüllen ist an die Origin der Seite gebunden');
 
   const { id: folderId } = await call('folder', { name: 'Arbeit' });
+  const stored = () => {
+    const l = browser.storage.local;
+    return l.get(null).then((d) => JSON.parse(d[`a:${d.active}:vault`]).ciphers.find((x) => x.id === id).key);
+  };
+  await call('sync');
+  const ownKey = await stored();
+  ok(/^2\./.test(ownKey || ''), 'neuer Eintrag hat am Server einen eigenen Schlüssel');
   it.login.password = 'zweites'; it.folderId = folderId;
   await call('save', { view: it });
   await call('sync');
   it = (await call('get', { id })).item;
   ok(it.login.password === 'zweites' && it.passwordHistory[0].password === 'erstes' && it.folderId === folderId, 'Bearbeiten: Passwortverlauf + Ordner');
+  ok((await stored()) === ownKey, 'Bearbeiten behält den eigenen Schlüssel');
   ok((await call('list', {})).folders.some((x) => x.name === 'Arbeit'), 'Ordnername entschlüsselt');
 
   for (const [type, key, obj] of [[3, 'card', { cardholderName: 'Bob', number: '4111111111111111', expMonth: '4', expYear: '2030', code: '123' }], [4, 'identity', { firstName: 'Bob', lastName: 'Bau', email: 'b@x.de', postalCode: '10115' }], [2, 'secureNote', { type: 0 }]]) {

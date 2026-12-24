@@ -7,18 +7,32 @@
       browser.runtime.sendMessage(m).catch(() => {});
     } catch {}
   };
+  const CHROME = globalThis.RW_PLATFORM === 'chrome';
+  // In Chrome ist storage.local für Content-Scripts gesperrt: Schalter beim Hintergrund erfragen (weckt ihn,
+  // deshalb nur auf Seiten mit Login-Feldern).
   const opts = () =>
-    browser.storage.local
-      .get('settings')
-      .then((r) => r.settings || {})
+    (CHROME ? browser.runtime.sendMessage({ cmd: 'pageSettings' }) : browser.storage.local.get('settings').then((r) => r.settings))
+      .then((s) => s || {})
       .catch(() => ({}));
+  const ready = (fn) => (document.readyState === 'loading' ? addEventListener('DOMContentLoaded', fn, { once: true }) : fn());
 
   // ---- 1. Abgeschickte Logins erkennen ("Speichern?" im Popup) ----
   let last = 0;
   const grab = (root) => {
     const scope = root && root.querySelectorAll ? root : document;
-    const pw = [...scope.querySelectorAll('input[type=password]')].find((e) => e.value);
+    const pws = [...scope.querySelectorAll('input[type=password]')].filter(
+      (e) => e.value && !/one-time-code|cc-csc/.test(e.autocomplete || ''),
+    );
+    const pw = pws[0];
     if (!pw) return;
+    // Mehrere Passwortfelder (Registrieren/Ändern): neu ist das ausgezeichnete, sonst das wiederholte,
+    // sonst das zweite Feld. Das davon abweichende ist das bisherige Passwort.
+    const fresh =
+      pws.find((e) => /new-password/.test(e.autocomplete || '')) ||
+      pws.find((e, i) => pws.some((x, j) => j > i && x.value === e.value)) ||
+      pws[1] ||
+      pw;
+    const old = pws.find((e) => e.value !== fresh.value);
     const now = Date.now();
     if (now - last < 1500) return;
     last = now;
@@ -31,7 +45,7 @@
         break;
       }
     }
-    say({ cmd: 'submitted', url: location.href, username, password: pw.value });
+    say({ cmd: 'submitted', url: location.href, username, password: fresh.value, oldPassword: old ? old.value : '' });
   };
   // Nur echte Nutzeraktionen (isTrusted): eine Seite soll keine Speichern-Abfragen fälschen können.
   addEventListener('submit', (e) => e.isTrusted && grab(e.target), true);
@@ -54,29 +68,95 @@
     true,
   );
 
-  // ---- 2. Einstellungen einmal lesen: Passkey-Brücke laden, optional Zähler / Auto-Ausfüllen ----
-  opts().then((s) => {
-    if (s.passkeys !== false && window.PublicKeyCredential) {
+  // ---- 2. Passkey-Brücke laden (Chrome: macht der Hintergrund), optional Zähler / Auto-Ausfüllen ----
+  if (!CHROME) {
+    opts().then((s) => {
+      if (s.passkeys === false || !window.PublicKeyCredential) return;
       const sc = document.createElement('script');
       sc.src = browser.runtime.getURL('passkey-page.js');
       sc.onload = sc.onerror = () => sc.remove();
       (document.head || document.documentElement).append(sc);
-    }
-    if ((s.badge || s.autoFill) && document.querySelector('input[type=password]')) say({ cmd: 'loginPage' });
+    });
+  }
+  ready(() => {
+    if (document.querySelector('input[type=password]')) opts().then((s) => (s.badge || s.autoFill) && say({ cmd: 'loginPage' }));
   });
 
-  // ---- 2b. Passkeys: Anfragen des Seiten-Skripts an RustWarden weiterreichen, Dialog als iframe zeigen ----
+  // ---- 2a. Fenster der Erweiterung in der Seite ----
+  // iframe in einem geschlossenen Shadow-Root (die Seite kommt weder an die Adresse mit dem Token noch an das
+  // iframe) und im Top-Layer (die Seite kann nichts darüberlegen, was nicht selbst dorthin gehoben wird).
+  function mount(page, hash, css) {
+    const host = document.createElement('div');
+    const base = 'all:initial;display:block;position:fixed;margin:0;padding:0;overflow:hidden;box-sizing:border-box;' +
+      'border:1px solid rgba(128,128,128,.5);box-shadow:0 8px 30px rgba(0,0,0,.3);background:#fff;z-index:2147483647;inset:auto;' + css;
+    host.style.cssText = base.replace(/;/g, ' !important;');
+    const frame = document.createElement('iframe');
+    frame.src = browser.runtime.getURL(page) + '#' + hash;
+    frame.style.cssText = 'display:block;border:0;width:100%;height:100%;color-scheme:light dark';
+    host.attachShadow({ mode: 'closed' }).append(frame);
+    document.documentElement.append(host);
+    try {
+      host.popover = 'manual';
+      host.showPopover();
+    } catch {} // ältere Browser: nur z-index
+    return {
+      host,
+      is: (e) => e.source === frame.contentWindow,
+      height: (h) => host.style.setProperty('height', h + 'px', 'important'),
+      remove: () => host.remove(),
+    };
+  }
+  // Ist das Fenster unverändert sichtbar? Der Hintergrund fragt vor jeder Aktion (Schutz vor Clickjacking).
+  function genuine(w) {
+    if (!w || !w.host.isConnected) return false;
+    let top = false;
+    try {
+      top = w.host.matches(':popover-open');
+    } catch {}
+    // Im Top-Layer wirken Effekte der Eltern nicht; sonst alle Vorfahren prüfen.
+    for (let e = w.host; e; e = top ? null : e.parentElement) {
+      const c = getComputedStyle(e);
+      if (Number(c.opacity) < 1 || c.visibility !== 'visible' || c.display === 'none') return false;
+      for (const k of ['filter', 'clipPath', 'transform', 'scale', 'rotate', 'maskImage']) if (c[k] && c[k] !== 'none') return false;
+      if (c.mixBlendMode !== 'normal') return false;
+    }
+    const r = w.host.getBoundingClientRect();
+    const [x0, x1] = [Math.max(r.left, 0), Math.min(r.right, innerWidth)];
+    const [y0, y1] = [Math.max(r.top, 0), Math.min(r.bottom, innerHeight)];
+    if (x1 - x0 < 150 || y1 - y0 < 25) return false;
+    return [[0.1, 0.2], [0.9, 0.2], [0.5, 0.5], [0.1, 0.8], [0.9, 0.8]].every(
+      ([fx, fy]) => document.elementFromPoint(x0 + (x1 - x0) * fx, y0 + (y1 - y0) * fy) === w.host,
+    );
+  }
+  browser.runtime.onMessage.addListener((m, sender, respond) => {
+    if (!m || sender.id !== browser.runtime.id || sender.tab) return;
+    if (m.evt === 'frameCheck') {
+      const ok = genuine({ inline: frame, passkey: pkFrame, save: bar }[m.kind]);
+      if (ok && m.kind === 'inline') closeMuted(); // vor dem Ausfüllen, das den Fokus verschiebt
+      respond({ ok });
+    } else if (m.evt === 'saveBar') {
+      if (m.token && !bar) bar = mount('save.html', m.token, 'top:14px;right:14px;width:340px;height:120px;border-radius:10px;');
+      respond({ has: !!bar });
+    }
+  });
+
+  // ---- 2b. „Speichern?“ nach dem Absenden ----
+  let bar = null;
+  addEventListener('message', (e) => {
+    if (!bar || !bar.is(e) || !e.data) return;
+    if (e.data.rw === 'close') {
+      bar.remove();
+      bar = null;
+    } else if (e.data.rw === 'size') bar.height(Math.max(60, Math.min(260, Number(e.data.h) || 120)));
+  });
+
+  // ---- 2c. Passkeys: Anfragen des Seiten-Skripts an RustWarden weiterreichen, Dialog als iframe zeigen ----
   let pkFrame = null;
   let pkDone = null;
   function pkDialog(reqId) {
     return new Promise((resolve) => {
       if (pkFrame) pkFrame.remove();
-      const f = (pkFrame = document.createElement('iframe'));
-      f.src = browser.runtime.getURL('passkey.html') + '#' + reqId;
-      f.style.cssText =
-        'position:fixed;z-index:2147483647;top:14px;right:14px;width:340px;height:150px;max-height:80vh;' +
-        'border:1px solid rgba(128,128,128,.5);border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.3);' +
-        'background:#fff;color-scheme:light dark;';
+      const f = (pkFrame = mount('passkey.html', reqId, 'top:14px;right:14px;width:340px;height:150px;max-height:80vh;border-radius:10px;'));
       const timer = setTimeout(() => pkDone && pkDone(), 120000);
       pkDone = async () => {
         clearTimeout(timer);
@@ -89,13 +169,12 @@
           resolve({ error: 'NotAllowedError' });
         }
       };
-      document.documentElement.append(f);
     });
   }
   addEventListener('message', async (e) => {
-    if (pkFrame && e.source === pkFrame.contentWindow && e.data) {
+    if (pkFrame && pkFrame.is(e) && e.data) {
       if (e.data.rw === 'pkDone' && pkDone) pkDone();
-      else if (e.data.rw === 'pkSize') pkFrame.style.height = Math.max(110, Math.min(460, Number(e.data.h) || 150)) + 'px';
+      else if (e.data.rw === 'pkSize') pkFrame.height(Math.max(110, Math.min(460, Number(e.data.h) || 150)));
       return;
     }
     if (e.source !== window || !e.data || e.data.rwpk !== 'req') return;
@@ -118,6 +197,10 @@
     if (frame) frame.remove();
     frame = null;
   }
+  function closeMuted() {
+    mute = Date.now() + 2500; // Fokus-Ereignisse des Ausfüllens nicht als neuen Anlass werten
+    close();
+  }
   // Einmal-Token pro Menü: nur von uns geöffnete iframes erhalten Zugriff (keine fremden iframes,
   // die inline.html selbst einbetten).
   async function open(t) {
@@ -131,14 +214,9 @@
     if (document.activeElement !== t) return;
     close();
     const r = t.getBoundingClientRect();
-    frame = document.createElement('iframe');
-    frame.src = browser.runtime.getURL('inline.html') + '#' + token;
     const w = Math.max(240, Math.min(r.width, 380));
-    frame.style.cssText =
-      'position:fixed;z-index:2147483647;border:1px solid rgba(128,128,128,.5);border-radius:8px;' +
-      'box-shadow:0 6px 24px rgba(0,0,0,.25);background:#fff;color-scheme:light dark;height:44px;' +
-      `width:${w}px;left:${Math.max(4, Math.min(r.left, innerWidth - w - 4))}px;top:${r.bottom + 3}px;`;
-    document.documentElement.append(frame);
+    const left = Math.max(4, Math.min(r.left, innerWidth - w - 4));
+    frame = mount('inline.html', token, `left:${left}px;top:${r.bottom + 3}px;width:${w}px;height:44px;border-radius:8px;`);
   }
   addEventListener(
     'focusin',
@@ -158,16 +236,12 @@
     },
     true,
   );
-  addEventListener('mousedown', (e) => frame && e.target !== frame && close(), true);
+  addEventListener('mousedown', (e) => frame && e.target !== frame.host && close(), true);
   addEventListener('scroll', () => frame && close(), true);
   addEventListener('resize', () => frame && close());
   addEventListener('message', (e) => {
-    if (!frame || e.source !== frame.contentWindow || !e.data) return;
-    if (e.data.rw === 'close') {
-      mute = Date.now() + 2500; // Fokus-Ereignisse des Ausfüllens nicht als neuen Anlass werten
-      close();
-    } else if (e.data.rw === 'size') {
-      frame.style.height = Math.max(36, Math.min(230, Number(e.data.h) || 44)) + 'px';
-    }
+    if (!frame || !frame.is(e) || !e.data) return;
+    if (e.data.rw === 'close') closeMuted();
+    else if (e.data.rw === 'size') frame.height(Math.max(36, Math.min(230, Number(e.data.h) || 44)));
   });
 })();

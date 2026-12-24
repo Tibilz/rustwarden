@@ -1,0 +1,44 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      vaultwarden: # Wegwerf-Server für tests/e2e.js
+        image: vaultwarden/server:latest
+        ports: ['127.0.0.1:18080:80']
+        env:
+          SIGNUPS_ALLOWED: 'true'
+          I_REALLY_WANT_VOLATILE_STORAGE: 'true'
+          LOGIN_RATELIMIT_MAX_BURST: '1000'
+          DOMAIN: http://localhost:18080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with: { tool: wasm-pack }
+      - name: Rust-Tests, WASM und Chrome-Build
+        run: ./build-chrome.sh
+      - name: Offline-Tests
+        run: for t in tests/*.test.js; do node "$t"; done
+      - name: End-to-End gegen Vaultwarden
+        run: |
+          curl -sf --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:18080/alive
+          node tests/e2e.js extension
+      - name: Browsertests
+        env: { HEADLESS: '1' }
+        run: |
+          npm i --no-save --no-audit --no-fund puppeteer-core
+          exe=$(npx --yes @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome" | tail -1 | cut -d' ' -f2-)
+          node tests/chrome-smoke.js "$exe"
+          node tests/chrome-page.js "$exe"
+      - uses: actions/upload-artifact@v4
+        with: { name: rustwarden-chrome, path: dist/rustwarden-chrome.zip }

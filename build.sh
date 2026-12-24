@@ -26,6 +26,14 @@ if [[ "${1:-}" == "--regen" || ! -d $PROJ/RustWarden.xcodeproj ]]; then
     --bundle-identifier dev.rustwarden.RustWarden \
     --macos-only --swift --no-open --no-prompt --force
 fi
+# Das Projekt listet die Dateien aus extension/ einzeln auf; fehlt eine, wäre die App unbemerkt unvollständig.
+for f in extension/*; do
+  # project.pbxproj (bis Xcode 26) oder project.xcproj
+  grep -qsE "/$f[\";]" $PROJ/RustWarden.xcodeproj/project.{pbxproj,xcproj} || {
+    echo "Das Xcode-Projekt kennt $f noch nicht – bitte einmal ./build.sh --regen ausführen (setzt eigene Signatur-Einstellungen im Projekt zurück)."
+    exit 1
+  }
+done
 cp native/SafariWebExtensionHandler.swift "$PROJ/RustWarden Extension/SafariWebExtensionHandler.swift"
 
 echo "==> Safari-App bauen"
